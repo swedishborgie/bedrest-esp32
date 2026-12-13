@@ -4,7 +4,6 @@
 set -e
 
 TAG_NAME="${GITHUB_REF#refs/tags/}"
-API_ROOT="${GITHUB_SERVER_URL:-https://git.michaelpowers.net}/api/v1"
 REPO="${GITHUB_REPOSITORY}"
 VERSION="${BUILD_VERSION:-dev}"
 SHA="${GITHUB_SHA}"
@@ -16,6 +15,26 @@ if [ -z "$TOKEN" ]; then
     echo "::error::No API token available. Add a GITEA_TOKEN repo secret."
     exit 1
 fi
+
+# Determine a working API root. GITHUB_SERVER_URL inside act may be the
+# in-cluster service URL; probe candidates and pick the first that answers.
+API_ROOT=""
+for candidate in "$GITHUB_SERVER_URL" "https://git.michaelpowers.net"; do
+    [ -z "$candidate" ] && continue
+    code=$(curl -s -o /dev/null -w '%{http_code}' \
+        -H "Authorization: token ${TOKEN}" \
+        "${candidate}/api/v1/repos/${REPO}" || true)
+    echo "Probe ${candidate}/api/v1/repos/${REPO} -> HTTP $code"
+    if [ "$code" = "200" ]; then
+        API_ROOT="${candidate}/api/v1"
+        break
+    fi
+done
+if [ -z "$API_ROOT" ]; then
+    echo "::error::No working API root found (checked GITHUB_SERVER_URL and git.michaelpowers.net)"
+    exit 1
+fi
+echo "Using API root: ${API_ROOT}"
 
 AUTH="Authorization: token ${TOKEN}"
 JSON_CT="Content-Type: application/json"
@@ -50,7 +69,7 @@ CODE=$(curl -s -o "$CREATE_FILE" -w '%{http_code}' -X POST \
 echo "Release create: HTTP $CODE"
 if [ "$CODE" != "201" ] && [ "$CODE" != "200" ]; then
     echo "Response body:"
-    cat "$CREATE_FILE"
+    head -c 2000 "$CREATE_FILE"
     echo
 fi
 rm -f "$PAYLOAD_FILE"
@@ -64,7 +83,6 @@ fi
 
 if [ -z "$RID" ]; then
     echo "::error::Could not create or find release for ${TAG_NAME}"
-    cat "$CREATE_FILE" 2>/dev/null || true
     exit 1
 fi
 echo "Release id: $RID"
