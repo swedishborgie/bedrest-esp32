@@ -1,0 +1,81 @@
+#!/bin/sh
+# Create a Gitea release for the current tag and attach firmware binaries.
+# Requires one of: GITEA_TOKEN *** secret), GITHUB_TOKEN (injected).
+set -e
+
+TAG_NAME="${GITHUB_REF#refs/tags/}"
+API_ROOT="${GITHUB_SERVER_URL:-https://git.michaelpowers.net}/api/v1"
+REPO="${GITHUB_REPOSITORY}"
+VERSION="${BUILD_VERSION:-dev}"
+SHA="${GITHUB_SHA}"
+
+# Pick an auth token (never print values)
+TOKEN="***
+[ -z "$TOKEN" ] && TOKEN="***
+if [ -z "$TOKEN" ]; then
+    echo "::error::No API token available. Add a GITEA_TOKEN repo secret."
+    exit 1
+fi
+
+AUTH="Authorization: token ${TOKEN}"
+JSON_CT="Content-Type: application/json"
+BIN_CT="Content-Type: application/octet-stream"
+
+# Build the JSON payload safely with python3 (available in act containers).
+PAYLOAD_FILE=$(mktemp)
+TAG_NAME="$TAG_NAME" BUILD_VERSION="$VERSION" SHA="$SHA" python3 - <<'PYEOF' > "$PAYLOAD_FILE"
+import json, os
+body = (
+    f"Firmware for XIAO ESP32S3 (build {os.environ['BUILD_VERSION']}, "
+    f"commit {os.environ['SHA']}).\n\n"
+    "Binaries are also in the container image:\n"
+    "  docker create --name fw "
+    f"git.michaelpowers.net/swedishborgie/bedrest-esp32:{os.environ['BUILD_VERSION']}\n"
+    "  docker cp fw:/src/build/bedrest-esp32.bin .\n"
+)
+print(json.dumps({
+    "tag_name": os.environ["TAG_NAME"],
+    "title": f"BedREST ESP32 {os.environ['TAG_NAME']}",
+    "body": body,
+    "draft": False,
+}))
+PYEOF
+
+# Create release; tolerate "already exists" by looking it up.
+CREATE_FILE=$(mktemp)
+CODE=$(curl -s -o "$CREATE_FILE" -w '%{http_code}' -X POST \
+    -H "$AUTH" -H "$JSON_CT" \
+    "${API_ROOT}/repos/${REPO}/releases" \
+    --data-binary "@${PAYLOAD_FILE}")
+echo "Release create: HTTP $CODE"
+rm -f "$PAYLOAD_FILE"
+
+if [ "$CODE" = "201" ] || [ "$CODE" = "200" ]; then
+    RID=$(sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' "$CREATE_FILE" | head -1)
+else
+    RID=$(curl -s -H "$AUTH" "${API_ROOT}/repos/${REPO}/releases/tags/${TAG_NAME}" \
+        | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' | head -1)
+fi
+
+if [ -z "$RID" ]; then
+    echo "::error::Could not create or find release for ${TAG_NAME}"
+    cat "$CREATE_FILE" 2>/dev/null || true
+    exit 1
+fi
+echo "Release id: $RID"
+
+# Attach firmware binaries (skip any that already exist)
+for f in build/bedrest-esp32.bin \
+         build/bootloader/bootloader.bin \
+         build/partition_table/partition-table.bin \
+         build/ota_data_initial.bin; do
+    [ -f "$f" ] || { echo "missing: $f"; continue; }
+    NAME=$(basename "$f")
+    CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+        -H "$AUTH" -H "$BIN_CT" \
+        --data-binary "@${f}" \
+        "${API_ROOT}/repos/${REPO}/releases/${RID}/assets?name=${NAME}")
+    echo "asset ${NAME}: HTTP $CODE"
+done
+
+rm -f "$CREATE_FILE"

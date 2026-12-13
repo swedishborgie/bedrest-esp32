@@ -89,53 +89,7 @@ jobs:
 
     - name: Create release and attach firmware binaries (tags only)
       if: startsWith(github.ref, 'refs/tags/v')
-      run: |
-        set -e
-        TAG_NAME="${GITHUB_REF#refs/tags/}"
-        API_ROOT="${GITHUB_SERVER_URL:-https://git.michaelpowers.net}/api/v1"
-        REPO="${{ github.repository }}"
-
-        # Probe available auth sources (values never printed)
-        for v in GITHUB_TOKEN GITEA_TOKEN; do
-          eval "val=\$${v}"
-          [ -n "$val" ] && echo "Auth source $v: ***" || echo "Auth source $v: *** set"
-        done
-        TOKEN="***
-        [ -z "$TOKEN" ] && TOKEN="***
-        if [ -z "$TOKEN" ]; then
-          echo "::error::No API token available (GITHUB_TOKEN/GITEA_TOKEN). Add a GITEA_TOKEN repo secret."
-          exit 1
-        fi
-
-        # Create the release (idempotent: ignore 409/422 if it already exists)
-        CREATE=$(curl -s -w '\n%{http_code}' -X POST \
-          -H "Authorization: token ${TOKEN}" 
-          -H "Content-Type: application/json" \
-          "${API_ROOT}/repos/${REPO}/releases" \
-          -d "{\"tag_name\": \"${TAG_NAME}\", \"title\": \"BedREST ESP32 ${TAG_NAME}\", \"body\": \"Firmware for XIAO ESP32S3. Build ${{ steps.version.outputs.version }}, commit ${GITHUB_SHA}. Extract binaries: docker run --rm git.michaelpowers.net/swedishborgie/bedrest-esp32:${{ steps.version.outputs.version }} tar -C /src/build -cf - . | tar -xf -\", \"draft\": false}")
-        CODE=$(echo "$CREATE" | tail -1)
-        echo "Release create HTTP $CODE"
-        if [ "$CODE" != "201" ] && [ "$CODE" != "200" ]; then
-          # Maybe it already exists; look it up
-          RID=$(curl -s -H "Authorization: token ${TOKEN}" \
-            "${API_ROOT}/repos/${REPO}/releases/tags/${TAG_NAME}" | sed -n 's/.*"id":\([0-9]*\).*/\1/p' | head -1)
-        else
-          RID=$(echo "$CREATE" | head -n -1 | sed -n 's/.*"id":\([0-9]*\).*/\1/p' | head -1)
-        fi
-        [ -z "$RID" ] && { echo "::error::Could not create/find release"; exit 1; }
-        echo "Release id: $RID"
-
-        # Attach each firmware binary
-        for f in build/bedrest-esp32.bin build/bootloader/bootloader.bin \
-                 build/partition_table/partition-table.bin build/ota_data_initial.bin; do
-          NAME=$(basename "$f")
-          curl -s -o /dev/null -w "asset ${NAME}: HTTP %{http_code}\n" \
-            -X POST \
-            -H "Authorization: token ${TOKEN}" \
-            -H "Content-Type: application/octet-stream" \
-            --data-binary "@${f}" \
-            "${API_ROOT}/repos/${REPO}/releases/assets?name=${NAME}"
-        done
       env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        BUILD_VERSION: ${{ steps.version.outputs.version }}
         GITEA_TOKEN: *** secrets.GITEA_TOKEN }}
+      run: sh scripts/create-release.sh
