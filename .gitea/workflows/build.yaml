@@ -41,10 +41,9 @@ jobs:
         echo "Generated version: ${VERSION}"
 
     - name: Build firmware in ESP-IDF container
-      # NOTE: we cannot bind-mount the workspace into a nested container here:
-      # $PWD is a path inside the act job container, but the docker daemon
-      # resolves -v paths on the host. Instead `docker build` streams the
-      # context over the socket, then we extract artifacts with create+cp.
+      # docker build streams context over socket (works in act containers);
+      # bind mounts don't work because $PWD is inside the job container but
+      # docker resolves paths on the host.
       run: |
         docker build -f Dockerfile.ci -t bedrest-firmware:${{ steps.version.outputs.version }} .
         CID=$(docker create bedrest-firmware:${{ steps.version.outputs.version }})
@@ -55,28 +54,19 @@ jobs:
         docker cp $CID:/src/build/ota_data_initial.bin build/
         docker rm $CID
 
-    - name: Upload firmware artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: bedrest-firmware-${{ steps.version.outputs.version }}
-        path: |
-          build/bedrest-esp32.bin
-          build/bootloader/bootloader.bin
-          build/partition_table/partition-table.bin
-          build/ota_data_initial.bin
-
-  release:
-    needs: build-firmware
-    runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
-    steps:
-    - name: Download artifact
-      uses: actions/download-artifact@v4
-      with:
-        name: bedrest-firmware-${{ needs.build-firmware.outputs.version }}
-
-    - name: Create Gitea release
-      uses: https://gitea.com/actions/gitea-release-action@v1
-      with:
-        files: bedrest-esp32.bin
-        tag_name: ${{ github.ref }}
+    - name: Print firmware info
+      run: |
+        echo "## Firmware Build Summary" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "**Version:** ${{ steps.version.outputs.version }}" >> $GITHUB_STEP_SUMMARY
+        echo "**Commit:** ${GITHUB_SHA:0:8}" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "| File | Size | SHA256 |" >> $GITHUB_STEP_SUMMARY
+        echo "|------|------|--------|" >> $GITHUB_STEP_SUMMARY
+        for f in build/bedrest-esp32.bin build/bootloader/bootloader.bin build/partition_table/partition-table.bin build/ota_data_initial.bin; do
+          if [ -f "$f" ]; then
+            SIZE=$(stat -c%s "$f")
+            HASH=$(sha256sum "$f" | cut -d' ' -f1)
+            echo "| \`$(basename $f)\` | ${SIZE} bytes | \`${HASH:0:16}...\` |" >> $GITHUB_STEP_SUMMARY
+          fi
+        done
