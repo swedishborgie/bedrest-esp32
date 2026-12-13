@@ -48,6 +48,11 @@ CODE=$(curl -s -o "$CREATE_FILE" -w '%{http_code}' -X POST \
     "${API_ROOT}/repos/${REPO}/releases" \
     --data-binary "@${PAYLOAD_FILE}")
 echo "Release create: HTTP $CODE"
+if [ "$CODE" != "201" ] && [ "$CODE" != "200" ]; then
+    echo "Response body:"
+    cat "$CREATE_FILE"
+    echo
+fi
 rm -f "$PAYLOAD_FILE"
 
 if [ "$CODE" = "201" ] || [ "$CODE" = "200" ]; then
