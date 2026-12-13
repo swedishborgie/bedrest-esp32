@@ -3,6 +3,7 @@
 # Dockerfile is what makes the ESP-IDF build work inside Gitea Actions.
 FROM docker.io/espressif/idf:release-v5.3
 
+WORKDIR /src
 COPY . /src
 
 RUN . $IDF_PATH/export.sh \
