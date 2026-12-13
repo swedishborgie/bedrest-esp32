@@ -1,0 +1,10 @@
+# CI build image for bedrest-esp32 firmware.
+# The build context is streamed by docker/act (no bind mounts), so this
+# Dockerfile is what makes the ESP-IDF build work inside Gitea Actions.
+FROM docker.io/espressif/idf:release-v5.3
+
+COPY . /src
+
+RUN . $IDF_PATH/export.sh \
+    && idf.py set-target esp32s3 \
+    && idf.py build

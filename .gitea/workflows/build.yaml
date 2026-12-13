@@ -41,12 +41,19 @@ jobs:
         echo "Generated version: ${VERSION}"
 
     - name: Build firmware in ESP-IDF container
+      # NOTE: we cannot bind-mount the workspace into a nested container here:
+      # $PWD is a path inside the act job container, but the docker daemon
+      # resolves -v paths on the host. Instead `docker build` streams the
+      # context over the socket, then we extract artifacts with create+cp.
       run: |
-        docker run --rm \
-          -v "$PWD":/workspace \
-          -w /workspace \
-          docker.io/espressif/idf:release-v5.3 \
-          bash -c ". \$IDF_PATH/export.sh && idf.py set-target esp32s3 && idf.py build"
+        docker build -f Dockerfile.ci -t bedrest-firmware:${{ steps.version.outputs.version }} .
+        CID=$(docker create bedrest-firmware:${{ steps.version.outputs.version }})
+        mkdir -p build/bootloader build/partition_table
+        docker cp $CID:/src/build/bedrest-esp32.bin build/
+        docker cp $CID:/src/build/bootloader/bootloader.bin build/bootloader/
+        docker cp $CID:/src/build/partition_table/partition-table.bin build/partition_table/
+        docker cp $CID:/src/build/ota_data_initial.bin build/
+        docker rm $CID
 
     - name: Upload firmware artifact
       uses: actions/upload-artifact@v4
