@@ -91,5 +91,5 @@ jobs:
       if: startsWith(github.ref, 'refs/tags/v')
       env:
         BUILD_VERSION: ${{ steps.version.outputs.version }}
-        GITEA_TOKEN: *** secrets.GITEA_TOKEN }}
+        GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
       run: sh scripts/create-release.sh
