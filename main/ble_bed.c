@@ -1,0 +1,259 @@
+#include "ble_bed.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+#include "esp_log.h"
+#include "nimble/nimble_port.h"
+#include "nimble/nimble_port_freertos.h"
+#include "host/ble_hs.h"
+#include "host/util/util.h"
+#include "services/gap/ble_svc_gap.h"
+#include "services/gatt/ble_svc_gatt.h"
+
+static const char *TAG = "bed_ble";
+
+/* Reverie MotionSIGNATURE bed (from bedrest.js):
+ * service        1b1d9641-b942-4da8-89cc-98e6a58fbd93
+ * characteristic 6af87926-dc79-412e-a3e0-5f85c2d55de2
+ * ble_uuid128_init() takes bytes most-significant-first. */
+static const ble_uuid128_t BED_SERVICE_UUID =
+    BLE_UUID128_INIT(0x93, 0xbd, 0x8f, 0xa5, 0xe6, 0x98, 0xcc, 0x89,
+                     0xda, 0x42, 0xb9, 0x1d, 0x41, 0x96, 0x1b, 0x1d);
+
+static const ble_uuid128_t BED_CHAR_UUID =
+    BLE_UUID128_INIT(0xe2, 0x5d, 0xd5, 0xc2, 0x85, 0x5f, 0xe0, 0xa3,
+                     0x2e, 0x41, 0x79, 0xdc, 0x26, 0xf8, 0x79, 0x6a);
+
+/* State kept across callbacks. */
+static struct {
+    uint8_t mac[6];
+    char label[32];
+    bool connected;
+    uint16_t conn_handle;
+    /** Attribute handle of the characteristic value we write to / subscribe on. */
+    uint16_t char_vhandle;
+    bedrest_status_cb_t on_status;
+    void *user_ctx;
+} s_bed;
+
+/** Parse one notification payload and dispatch it. */
+static void parse_notification(const struct os_mbuf *om) {
+    uint8_t data[64];
+    int len = OS_MBUF_PKTLEN(om);
+    if (len <= 0 || len > (int)sizeof(data)) {
+        return;
+    }
+    /* Single-mbuf notifications cover us: the bed frames are < 10 bytes. */
+    os_mbuf_copydata(om, 0, len, data);
+
+    if (len < 2) {
+        return;
+    }
+    if (data[0] == 0x56) {
+        /* Version string: log only. */
+        ESP_LOGI(TAG, "Bed version: %.*s", len - 1, &data[1]);
+    } else if (data[0] == 0x55 && data[1] == 0x00 && len >= 9) {
+        /* Position/vibration frame. */
+        bedrest_status_t status = {
+            .head_pos = data[2],
+            .foot_pos = data[3],
+            .head_massage = data[4],
+            .foot_massage = data[5],
+        };
+        if (s_bed.on_status != NULL) {
+            s_bed.on_status(&status, s_bed.user_ctx);
+        }
+    } else if (data[0] == 0x55 && data[1] == 0x66) {
+        ESP_LOGD(TAG, "Heartbeat");
+    } else {
+        ESP_LOGW(TAG, "Unknown notification (%d bytes)", len);
+    }
+}
+
+/** True if a (little-endian) NimBLE address matches the reversed config MAC. */
+static bool mac_reversed_eq(const uint8_t *nimble_addr, const uint8_t *config_mac) {
+    for (int i = 0; i < 6; i++) {
+        if (nimble_addr[i] != config_mac[5 - i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int gap_event_cb(struct ble_gap_event *event, void *arg);
+
+/** Scan/disconnect helper: start looking for the bed again. */
+static void start_scan(void) {
+    struct ble_gap_disc_params disc_params = {
+        .itvl = 80,   /* 0.625ms units -> 50ms interval */
+        .window = 40, /* 25ms window */
+        .filter_duplicates = 1,
+    };
+    /* duration_ms = BLE_HS_FOREVER; events arrive via the GAP callback. */
+    int rc = ble_gap_disc(BLE_OWN_ADDR_PUBLIC, BLE_HS_FOREVER,
+                          &disc_params, gap_event_cb, NULL);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "Scan start failed (%d)", rc);
+    }
+}
+
+/** Subscribe for notifications on the bed characteristic. */
+static void subscribe_to_bed(uint16_t conn_handle, uint16_t val_handle) {
+    /* Writes (01,00) to the CCCD internally after discovering descriptors. */
+    int rc = ble_gattc_register_for_notification(conn_handle, val_handle);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "Notification registration failed (%d)", rc);
+        return;
+    }
+    ESP_LOGI(TAG, "Registered for bed notifications");
+}
+
+/** Characteristic discovery callback. */
+static int char_disc_cb(uint16_t conn_handle, const struct ble_gatt_error *error,
+                        const struct ble_gatt_chr *chr, void *arg) {
+    if (error->status != 0) {
+        ESP_LOGW(TAG, "Characteristic discovery error (%d)", error->status);
+        return 0;
+    }
+    if (chr == NULL) {
+        /* Discovery finished without a match. */
+        ESP_LOGW(TAG, "Bed characteristic not found");
+        return 0;
+    }
+    s_bed.char_vhandle = chr->val_handle;
+    ESP_LOGI(TAG, "Found bed characteristic (value handle %u)", chr->val_handle);
+    subscribe_to_bed(conn_handle, chr->val_handle);
+    return 1; /* Stop discovery. */
+}
+
+/** Service discovery callback: then look for our characteristic inside it. */
+static int svc_disc_cb(uint16_t conn_handle, const struct ble_gatt_error *error,
+                       const struct ble_gatt_svc *svc, void *arg) {
+    if (error->status != 0) {
+        ESP_LOGW(TAG, "Service discovery error (%d)", error->status);
+        return 0;
+    }
+    if (svc == NULL) {
+        ESP_LOGW(TAG, "Bed service not found");
+        return 0;
+    }
+    ESP_LOGI(TAG, "Found bed service (handles %u-%u)", svc->start_handle, svc->end_handle);
+    int rc = ble_gattc_disc_chrs_by_uuid(conn_handle, svc->start_handle,
+                                         svc->end_handle, &BED_CHAR_UUID.u,
+                                         char_disc_cb, NULL);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "Characteristic discovery failed (%d)", rc);
+    }
+    return 1; /* Stop service discovery. */
+}
+
+/** GAP event handler: scan results, connect/disconnect, notifications. */
+static int gap_event_cb(struct ble_gap_event *event, void *arg) {
+    switch (event->type) {
+    case BLE_GAP_EVENT_DISC:
+        /* Only interested in our bed's MAC. NimBLE stores addresses
+         * little-endian; accept both byte orders so the Kconfig MAC can be
+         * written either way. */
+        if (memcmp(event->disc.addr.val, s_bed.mac, 6) == 0 ||
+            mac_reversed_eq(event->disc.addr.val, s_bed.mac)) {
+            ESP_LOGI(TAG, "Found bed %s, connecting", s_bed.label);
+            struct ble_gap_conn_params conn_params = {
+                .scan_itvl = 80,
+                .scan_window = 40,
+                .itvl_min = 24,  /* 30ms */
+                .itvl_max = 40,  /* 50ms */
+                .latency = 0,
+                .supervision_timeout = 400, /* 4s */
+            };
+            int rc = ble_gap_connect(BLE_OWN_ADDR_PUBLIC, &event->disc.addr,
+                                     10000, &conn_params, gap_event_cb, NULL);
+            if (rc != 0) {
+                ESP_LOGW(TAG, "Connect failed (%d)", rc);
+            }
+        }
+        return 0;
+
+    case BLE_GAP_EVENT_CONNECT:
+        if (event->connect.status == 0) {
+            s_bed.connected = true;
+            s_bed.conn_handle = event->connect.conn_handle;
+            ESP_LOGI(TAG, "Connected to bed %s", s_bed.label);
+            int rc = ble_gattc_disc_svc_by_uuid(
+                event->connect.conn_handle, &BED_SERVICE_UUID.u, svc_disc_cb, NULL);
+            if (rc != 0) {
+                ESP_LOGW(TAG, "Service discovery failed (%d)", rc);
+            }
+        } else {
+            ESP_LOGW(TAG, "Connect failed (%d), rescanning", event->connect.status);
+            start_scan();
+        }
+        return 0;
+
+    case BLE_GAP_EVENT_DISCONNECT:
+        s_bed.connected = false;
+        s_bed.char_vhandle = 0;
+        ESP_LOGW(TAG, "Disconnected from bed %s (%d), rescanning",
+                 s_bed.label, event->disconnect.reason);
+        start_scan();
+        return 0;
+
+    case BLE_GAP_EVENT_NOTIFY_RX:
+        if (event->notify_rx.attr_handle == s_bed.char_vhandle) {
+            parse_notification(event->notify_rx.om);
+        }
+        return 0;
+
+    default:
+        return 0;
+    }
+}
+
+static void nimble_host_task(void *param) {
+    nimble_port_run();
+    nimble_port_freertos_deinit();
+}
+
+esp_err_t bedrest_ble_start(const uint8_t bed_mac[6], const char *label,
+                            bedrest_status_cb_t on_status, void *user_ctx) {
+    memcpy(s_bed.mac, bed_mac, 6);
+    strncpy(s_bed.label, label ? label : "bed", sizeof(s_bed.label) - 1);
+    s_bed.on_status = on_status;
+    s_bed.user_ctx = user_ctx;
+
+    int rc = nimble_port_init();
+    if (rc != 0) {
+        return ESP_FAIL;
+    }
+
+    /* Own identity address. */
+    rc = ble_hs_util_ensure_addr(0);
+    if (rc != 0) {
+        return ESP_FAIL;
+    }
+
+    ble_svc_gap_init();
+    ble_svc_gatt_init();
+    ble_svc_gap_device_name_set(s_bed.label);
+
+    xTaskCreate(nimble_host_task, "nimble_host", 4096, NULL, 5, NULL);
+
+    start_scan();
+    return ESP_OK;
+}
+
+esp_err_t bedrest_ble_send(const uint8_t *packet, size_t len) {
+    if (!s_bed.connected || s_bed.char_vhandle == 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    /* Write without response to the characteristic value attribute. */
+    return ble_gattc_write_no_rsp_flat(s_bed.conn_handle, s_bed.char_vhandle,
+                                       packet, len);
+}
+
+bool bedrest_ble_connected(void) {
+    return s_bed.connected;
+}

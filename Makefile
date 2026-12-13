@@ -1,0 +1,56 @@
+.PHONY: test build menuconfig clean flash monitor help
+
+# Version metadata stamped into the firmware.
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+
+## test: Build and run host-side protocol unit tests (no ESP-IDF needed).
+test:
+	@echo "→ Running protocol unit tests..."
+	cc -Wall -Wextra -Werror -I components/bedrest_protocol/include \
+		test/test_bed_command.c components/bedrest_protocol/bed_command.c \
+		-o /tmp/test_bed_command
+	/tmp/test_bed_command
+
+## build: Full firmware build inside the ESP-IDF podman container.
+build:
+	podman run --rm -v $(CURDIR):/workspace -w /workspace \
+		--entrypoint bash docker.io/espressif/idf:release-v5.3 -c \
+		". \$$IDF_PATH/export.sh && idf.py set-target esp32s3 && idf.py build"
+
+## menuconfig: Open the configuration UI in the container.
+menuconfig:
+	podman run --rm -it -v $(CURDIR):/workspace -w /workspace \
+		--entrypoint bash docker.io/espressif/idf:release-v5.3 -c \
+		". \$$IDF_PATH/export.sh && idf.py menuconfig"
+
+## flash: Flash to a connected XIAO ESP32-S3 over USB-C.
+## The XIAO uses the native USB port (no UART bridge), so pass --device for
+## whatever /dev/ttyACM* or /dev/ttyUSB* appears when plugged in, e.g.:
+##   make flash FLASH_DEVICE=/dev/ttyACM0
+FLASH_DEVICE ?= /dev/ttyACM0
+flash:
+	podman run --rm -it --device $(FLASH_DEVICE) -v $(CURDIR):/workspace -w /workspace \
+		--entrypoint bash docker.io/espressif/idf:release-v5.3 -c \
+		". \$$IDF_PATH/export.sh && idf.py flash"
+
+## monitor: Serial monitor over the XIAO's native USB port.
+monitor:
+	podman run --rm -it --device $(FLASH_DEVICE) -v $(CURDIR):/workspace -w /workspace \
+		--entrypoint bash docker.io/espressif/idf:release-v5.3 -c \
+		". \$$IDF_PATH/export.sh && idf.py monitor"
+
+## erase-flash: Wipe the flash (e.g. to reset NVS config).
+erase-flash:
+	podman run --rm -it --device $(FLASH_DEVICE) -v $(CURDIR):/workspace -w /workspace \
+		--entrypoint bash docker.io/espressif/idf:release-v5.3 -c \
+		". \$$IDF_PATH/export.sh && idf.py erase-flash"
+
+## clean: Remove build artifacts.
+clean:
+	podman run --rm -v $(CURDIR):/workspace -w /workspace \
+		--entrypoint bash docker.io/espressif/idf:release-v5.3 -c \
+		". \$$IDF_PATH/export.sh && idf.py fullclean"
+
+help:
+	@grep -E '^## ' Makefile | sed 's/## //'

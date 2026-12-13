@@ -1,0 +1,30 @@
+# Default SDK config for bedrest-esp32 (ESP32-S3 target).
+CONFIG_IDF_TARGET="esp32s3"
+
+# Flash size: 8MB (ESP32-S3-WROOM-1-N8R8 style modules).
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+
+# Partition table with OTA slots.
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# Bluetooth: NimBLE. Central role connects to the bed; peripheral role stays
+# enabled because IDF gates ble_svc_gatt_init()/GAP service behind it (we never
+# advertise or accept connections, so it is inert).
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=y
+CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
+CONFIG_BT_NIMBLE_ROLE_BROADCASTER=n
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=256
+
+# GAP service (device name) and GATT client support.
+CONFIG_BT_NIMBLE_GAP_SERVICE=y
+CONFIG_BT_NIMBLE_GATT_CLIENT=y
+
+# NimBLE host task sizing is fine at defaults for a single connection.
+
+# Reduce log noise from Bluetooth controller internals.
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y

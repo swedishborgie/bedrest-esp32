@@ -1,0 +1,31 @@
+menu "BedREST Configuration"
+
+    config BEDREST_BED_LABEL
+        string "Bed label used in MQTT topics and commands"
+        default "bed1"
+
+    config BEDREST_BED_MAC
+        string "MAC address of the bed (AA:BB:CC:DD:EE:FF)"
+        default ""
+
+    config BEDREST_WIFI_SSID
+        string "WiFi SSID"
+        default ""
+
+    config BEDREST_WIFI_PASSWORD
+        string "WiFi password"
+        default ""
+
+    config BEDREST_MQTT_URI
+        string "MQTT broker URI (mqtt://host:port)"
+        default "mqtt://mqtt.go.lan:1883"
+
+    config BEDREST_MQTT_USER
+        string "MQTT username (leave empty for anonymous)"
+        default ""
+
+    config BEDREST_MQTT_PASSWORD
+        string "MQTT password"
+        default ""
+
+endmenu

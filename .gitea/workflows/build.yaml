@@ -1,0 +1,75 @@
+name: Build BedREST ESP32 Firmware
+on: [push]
+
+env:
+  REGISTRY: git.michaelpowers.net
+  IMAGE_NAME: swedishborgie/bedrest-esp32
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Run protocol unit tests
+      run: |
+        cc -Wall -Wextra -Werror \
+           -I components/bedrest_protocol/include \
+           test/test_bed_command.c \
+           components/bedrest_protocol/bed_command.c \
+           -o /tmp/test_bed
+        /tmp/test_bed
+
+  build-firmware:
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Generate version from run number
+      id: version
+      run: |
+        MAJOR=0
+        MINOR=1
+        PATCH=${{ github.run_number }}
+        VERSION="${MAJOR}.${MINOR}.${PATCH}"
+        echo "version=${VERSION}" >> $GITHUB_OUTPUT
+        echo "Generated version: ${VERSION}"
+
+    - name: Build firmware in ESP-IDF container
+      run: |
+        podman run --rm \
+          -v "$PWD":/workspace \
+          -w /workspace \
+          docker.io/espressif/idf:release-v5.3 \
+          bash -c ". \$IDF_PATH/export.sh && idf.py set-target esp32s3 && idf.py build"
+
+    - name: Upload firmware artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: bedrest-firmware-${{ steps.version.outputs.version }}
+        path: |
+          build/bedrest-esp32.bin
+          build/bootloader/bootloader.bin
+          build/partition_table/partition-table.bin
+          build/ota_data_initial.bin
+
+  release:
+    needs: build-firmware
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+    - name: Download artifact
+      uses: actions/download-artifact@v4
+      with:
+        name: bedrest-firmware-${{ needs.build-firmware.outputs.version }}
+
+    - name: Create Gitea release
+      uses: https://gitea.com/actions/gitea-release-action@v1
+      with:
+        files: bedrest-esp32.bin
+        tag_name: ${{ github.ref }}
