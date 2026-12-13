@@ -42,7 +42,7 @@ jobs:
 
     - name: Build firmware in ESP-IDF container
       run: |
-        podman run --rm \
+        docker run --rm \
           -v "$PWD":/workspace \
           -w /workspace \
           docker.io/espressif/idf:release-v5.3 \
