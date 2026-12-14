@@ -22,7 +22,7 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v4
 
-    - name: Derive version from tag (fallback: run number)
+    - name: Derive version from tag (fallback is run number)
       id: version
       run: |
         # Tagged builds carry the release version; branch pushes fall back to
