@@ -49,10 +49,7 @@ import json, os
 body = (
     f"Firmware for XIAO ESP32S3 (build {os.environ['BUILD_VERSION']}, "
     f"commit {os.environ['SHA']}).\n\n"
-    "Binaries are also in the container image:\n"
-    "  docker create --name fw "
-    f"git.michaelpowers.net/swedishborgie/bedrest-esp32:{os.environ['BUILD_VERSION']}\n"
-    "  docker cp fw:/src/build/bedrest-esp32.bin .\n"
+    "Flash with: make flash FLASH_DEVICE=/dev/ttyACM0\n"
 )
 print(json.dumps({
     "tag_name": os.environ["TAG_NAME"],
