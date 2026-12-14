@@ -22,13 +22,18 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v4
 
-    - name: Generate version from run number
+    - name: Derive version from tag (fallback: run number)
       id: version
       run: |
-        MAJOR=0
-        MINOR=1
-        PATCH=${{ github.run_number }}
-        VERSION="${MAJOR}.${MINOR}.${PATCH}"
+        # Tagged builds carry the release version; branch pushes fall back to
+        # a run-number dev version so CI artifacts stay distinguishable.
+        if [ "${GITHUB_REF}" = refs/heads/main ] || [ "${GITHUB_REF}" = refs/heads/master ]; then
+          VERSION="0.0.0-dev.${GITHUB_RUN_NUMBER}"
+        elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+          VERSION="${GITHUB_REF#refs/tags/v}"
+        else
+          VERSION="0.0.0-ci.${GITHUB_RUN_NUMBER}"
+        fi
         echo "version=${VERSION}" >> $GITHUB_OUTPUT
         echo "Generated version: ${VERSION}"
 
@@ -73,6 +78,8 @@ jobs:
 
     - name: Create release and attach firmware binaries (tags only)
       if: startsWith(github.ref, 'refs/tags/v')
+      # create-release.sh looks up the tag's existing release first; it must
+      # see the same version the firmware was built with.
       env:
         BUILD_VERSION: ${{ steps.version.outputs.version }}
         RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
