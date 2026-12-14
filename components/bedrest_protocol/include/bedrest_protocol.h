@@ -18,6 +18,15 @@ extern "C" {
 /** Maximum length of a single bed command packet (lighttimer is 5 bytes). */
 #define BEDREST_CMD_MAX_LEN 8
 
+/* Wire-protocol limits for the parameterized position/massage commands.
+ * Single source of truth: ARG_COMMANDS in bed_command.c enforces these via
+ * min/max, and main.c sizes the HA number entities and the position-limit
+ * auto-stop from them. The values match bedrest.js / the 0x51-0x54 ranges. */
+#define BED_POSITION_MIN 0
+#define BED_POSITION_MAX 100 /* headposition/footposition (0x55 0x51 / 0x52) */
+#define BED_MASSAGE_MIN 0
+#define BED_MASSAGE_MAX 10   /* headmassage/footmassage (0x55 0x53 / 0x54) */
+
 /** A fixed, argument-less bed command. */
 typedef struct {
     const char *name;

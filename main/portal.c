@@ -18,6 +18,8 @@
 #include "lwip/sockets.h"
 #include "lwip/netdb.h"
 
+#include "util.h"
+
 /* The AP's own address, cached at portal start so dns_answer can hand out a
  * usable IP (the SoftAP default 192.168.4.1 unless configured otherwise). */
 static uint32_t s_ap_ip = 0;
@@ -35,7 +37,19 @@ struct dns_header {
 
 static const char *TAG = "portal";
 
+/* WiFi scan bookkeeping. The SoftAP driver holds at most a few dozen BSS
+ * entries; we ask for this many and wait up to SCAN_RETRY_COUNT x
+ * SCAN_RETRY_DELAY_MS for the initial scan to finish. */
 #define SCAN_RESULTS_MAX 20
+#define SCAN_RETRY_COUNT 5
+#define SCAN_RETRY_DELAY_MS 200
+/* Cap on SSIDs echoed back by /scan: bounds the JSON output even when every
+ * neighbour SSID is maximal length. cJSON escapes each entry, so the printed
+ * array stays well under the HTTP response limit. */
+#define SCAN_LIST_MAX 16
+/* DNS UDP datagrams never exceed 512 bytes (classic DNS limit, and what the
+ * receive buffer below is sized for); dns_answer() re-checks len itself. */
+#define DNS_MAX_DATAGRAM 512
 
 /* Set when the user submits the form; portal task then reboots. */
 static EventGroupHandle_t s_portal_done;
@@ -123,12 +137,12 @@ static esp_err_t handle_scan(httpd_req_t *req) {
     uint16_t num = SCAN_RESULTS_MAX;
     esp_err_t err;
     /* The initial scan may still be running; wait briefly for it. */
-    for (int attempt = 0; attempt < 5; attempt++) {
+    for (int attempt = 0; attempt < SCAN_RETRY_COUNT; attempt++) {
         err = esp_wifi_scan_get_ap_records(&num, ap_records);
         if (err == ESP_OK && num > 0) {
             break;
         }
-        vTaskDelay(pdMS_TO_TICKS(200));
+        vTaskDelay(pdMS_TO_TICKS(SCAN_RETRY_DELAY_MS));
     }
     if (err != ESP_OK || num == 0) {
         return send_response(req, "application/json", "[]", -1);
@@ -157,7 +171,7 @@ static esp_err_t handle_scan(httpd_req_t *req) {
         }
         /* cJSON escapes the string when printing; cap list length so a
          * wall of SSIDs can't overflow the output buffer. */
-        if (cJSON_GetArraySize(arr) >= 16 ||
+        if ((int)cJSON_GetArraySize(arr) >= SCAN_LIST_MAX ||
             !cJSON_AddItemToArray(arr, cJSON_CreateString(ssid))) {
             break;
         }
@@ -220,6 +234,9 @@ static esp_err_t handle_save(httpd_req_t *req) {
         return httpd_resp_send(req, NULL, 0);
     }
 
+    /* Largest form payload we accept: the fields are each capped by
+     * config_store.h limits plus JSON overhead; read_body() rejects anything
+     * larger rather than truncating. */
     char buf[1024];
     if (read_body(req, buf, sizeof(buf)) < 0) {
         return send_response(req, "application/json",
@@ -257,13 +274,15 @@ static esp_err_t handle_save(httpd_req_t *req) {
                              "{\"ok\":false,\"error\":\"field too long\"}", -1);
     }
 
-    uint8_t mac[6];
+    uint8_t mac[BEDREST_MAC_BYTES];
     /* Reject over-long WiFi credentials with a specific message: accepting
      * them would save config that bedrest_config_load rejects at boot,
      * bouncing the device back to the portal in a loop. Limits are the ones
      * wifi_sta_config_t can actually represent (see config_store.h). */
     if (strlen(cfg.ssid) > BEDREST_SSID_MAX_LEN ||
         strlen(cfg.pass) > BEDREST_PASS_MAX_LEN) {
+        /* The format below is ~60 fixed chars plus up to 3 digits per limit
+         * value; 96 bytes cannot truncate. */
         char msg[96];
         snprintf(msg, sizeof(msg),
                  "{\"ok\":false,\"error\":\"wifi ssid max %d chars, "
@@ -280,6 +299,8 @@ static esp_err_t handle_save(httpd_req_t *req) {
 
     esp_err_t err = bedrest_config_save(&cfg);
     if (err != ESP_OK) {
+        /* The format is ~30 fixed chars plus one signed decimal error code;
+         * 64 bytes cannot truncate. */
         char msg[64];
         snprintf(msg, sizeof(msg), "{\"ok\":false,\"error\":\"nvs %d\"}", (int)err);
         return send_response(req, "application/json", msg, -1);
@@ -322,6 +343,10 @@ static esp_err_t handle_connecttest(httpd_req_t *req) {
 
 /* ---- DNS hijack (captive portal detection) ---- */
 
+/* Size of one appended A-record answer: name pointer (2) + type (2) + class
+ * (2) + ttl (4) + rdlen (2) + 4-byte rdata. */
+#define DNS_ANSWER_RECORD_LEN 16
+
 /* Minimal DNS wire format: copy the question section verbatim and answer
  * with a single A record pointing at 0.0.0.0. Phones/OSes treat that as
  * "no internet here" and open their captive-portal probe URL. */
@@ -359,12 +384,12 @@ done_names:
         return; /* malformed question name */
     }
 
-    uint8_t resp[512];
+    uint8_t resp[DNS_MAX_DATAGRAM];
     /* The response mirrors the query up to q, then appends exactly one
      * answer record: C0 0C name pointer (2) + type (2) + class (2) + ttl (4)
      * + rdlen (2) + 4-byte rdata = 16 bytes. Bound-check before writing,
      * not after. */
-    if ((size_t)(q - pkt) + 16 > sizeof(resp)) {
+    if ((size_t)(q - pkt) + DNS_ANSWER_RECORD_LEN > sizeof(resp)) {
         return;
     }
     memcpy(resp, pkt, (size_t)(q - pkt));
@@ -421,7 +446,7 @@ static void dns_task(void *arg) {
         return;
     }
 
-    uint8_t buf[512];
+    uint8_t buf[DNS_MAX_DATAGRAM];
     for (;;) {
         struct sockaddr_in src;
         socklen_t srclen = sizeof(src);
@@ -502,12 +527,13 @@ esp_err_t bedrest_portal_start(void) {
     /* SoftAP interface. */
     esp_netif_create_default_wifi_ap();
 
-    uint8_t mac[6];
+    uint8_t mac[BEDREST_MAC_BYTES];
     esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP);
-    /* "bedrest-setup-" + 4 hex digits; sized from the literal so the
-     * strlcpy into wc.ap.ssid (32 bytes) can never truncate. */
-    char ap_ssid[sizeof("bedrest-setup-") + 4 + 1];
-    snprintf(ap_ssid, sizeof(ap_ssid), "bedrest-setup-%02X%02X", mac[4], mac[5]);
+    /* "bedrest-setup-" + 2 MAC bytes as 4 hex digits; sized from the literal
+     * so the strlcpy into wc.ap.ssid (32 bytes) can never truncate. */
+    char ap_ssid[sizeof("bedrest-setup-") + 2 * 2 + 1];
+    snprintf(ap_ssid, sizeof(ap_ssid), "bedrest-setup-%02X%02X",
+             mac[BEDREST_MAC_BYTES - 2], mac[BEDREST_MAC_BYTES - 1]);
 
     wifi_config_t wc = {0};
     strlcpy((char *)wc.ap.ssid, ap_ssid, sizeof(wc.ap.ssid));

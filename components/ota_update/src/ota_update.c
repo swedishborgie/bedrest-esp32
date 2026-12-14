@@ -21,11 +21,15 @@
 
 static const char *TAG = "ota";
 
-/* Mirror the config_store.h limits (BEDREST_OTA_URL_BASE_MAX_LEN + 1 and
- * BEDREST_OTA_TOKEN_MAX_LEN + 1). This component deliberately does not depend
- * on main/, so the values are duplicated here; keep them in sync. */
-#define OTA_BASE_URL_MAX 160
-#define OTA_TOKEN_MAX    64
+/* Mirror the config_store.h limits: BEDREST_OTA_URL_BASE_MAX_LEN is 159 and
+ * BEDREST_OTA_TOKEN_MAX_LEN is 63, both NUL-exclusive, so these buffers (which
+ * hold the value plus NUL) are each one byte larger. This component deliberately
+ * does not depend on main/, so the numbers are duplicated here; the arithmetic
+ * below keeps the +1 explicit and a _Static_assert in bedrest_ota_init() would
+ * need a header dependency, so keep them in sync by hand if the config limits
+ * ever change. */
+#define OTA_BASE_URL_MAX 160 /* == BEDREST_OTA_URL_BASE_MAX_LEN (159) + 1 */
+#define OTA_TOKEN_MAX    64  /* == BEDREST_OTA_TOKEN_MAX_LEN (63) + 1 */
 /* Longest release tag we accept. Sized to the version-string constant in
  * ota_update_version.h: longer tags are rejected rather than truncated, so a
  * clipped tag can never be mistaken for a valid version. */
@@ -155,9 +159,12 @@ static bool ota_parse_latest_tag(const char *json, char *out, size_t out_size) {
               strlen(tag->valuestring) < out_size;
     if (ok) {
         /* strlcpy takes a non-const dest but also reads src; the source is
-         * const here, so copy explicitly rather than casting away const. */
-        memcpy(out, tag->valuestring, strlen(tag->valuestring));
-        out[strlen(tag->valuestring)] = '\0';
+         * const here, so copy explicitly rather than casting away const.
+         * The length was just validated against out_size, and the NUL below
+         * lands at index strlen < out_size. */
+        size_t len = strlen(tag->valuestring);
+        memcpy(out, tag->valuestring, len);
+        out[len] = '\0';
     }
     cJSON_Delete(root);
     return ok;

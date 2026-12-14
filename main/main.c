@@ -113,9 +113,21 @@ static esp_mqtt_client_handle_t s_mqtt;
  * release message is ever lost (HA restart, WiFi blip) the watchdog force-
  * stops after CONFIG_BEDREST_MOTION_WATCHDOG_MS, and position-limit reached
  * also auto-stops. */
+/* Accepted hold-to-move timeout window (ms); also shown in the error message
+ * when a command falls outside it. */
+#define MOTION_TIMEOUT_MIN_MS 200
+#define MOTION_TIMEOUT_MAX_MS 120000
+
 #define MOTION_POSITION_MASK 0x0F /* headup/headdown/footup/footdown bits */
 #define MOTION_MASSAGE_MASK  0xF0 /* massageheadup/.../massagefootdown bits */
+/* One latch slot per motion command bit (8 bits across both masks). Sized
+ * from the masks so adding/removing a motion command can't silently drop a
+ * deadline; the compile-time check below enforces it. */
 #define MOTION_MAX_COMMANDS  8
+_Static_assert(__builtin_popcount((unsigned)(MOTION_POSITION_MASK |
+                                             MOTION_MASSAGE_MASK)) ==
+                   MOTION_MAX_COMMANDS,
+               "MOTION_MAX_COMMANDS must equal the number of motion bits");
 static uint8_t s_motion_active;   /* bitmask of active motion commands */
 /** Per-command stop deadlines; index i corresponds to bit (1 << i). */
 static TickType_t s_motion_deadline[MOTION_MAX_COMMANDS];
@@ -245,8 +257,18 @@ static void motion_stop_all(const char *reason);
 static void handle_motion_stop(const char *cmd_name);
 
 /* ---- OTA state (HA-facing) ---- */
-static volatile int s_ota_progress_pct = -1; /* -1 = idle/unknown */
-static int s_ota_last_published_pct = -100;  /* throttling for progress_cb */
+
+/** Republish the OTA progress sensor only when the percent changes by at
+ *  least this much, so a long download doesn't flood the broker. */
+#define OTA_PROGRESS_PUBLISH_STEP 5
+/** Initial "nothing published yet" sentinel; any real percent (>= 0) is at
+ *  least this far above it, guaranteeing the first progress report goes out. */
+#define OTA_PROGRESS_NEVER (-100)
+/** Idle/unknown marker for s_ota_progress_pct (no percent in flight). */
+#define OTA_PROGRESS_IDLE (-1)
+
+static volatile int s_ota_progress_pct = OTA_PROGRESS_IDLE;
+static int s_ota_last_published_pct = OTA_PROGRESS_NEVER;
 static bool s_ota_installing;
 
 /** Publish OTA status to HA: current version sensor plus a progress sensor
@@ -255,8 +277,9 @@ static void mqtt_publish_ota_state(void) {
     if (s_mqtt == NULL) {
         return;
     }
-    /* Version strings are capped at BEDREST_VERSION_STR_MAX_LEN-1 by the OTA
-     * component; 48 bytes of headroom keeps this truncation-proof. */
+    /* Version strings are capped at BEDREST_VERSION_STR_MAX_LEN (32 incl.
+     * NUL) by the OTA component; 16 bytes of slack keeps this
+     * truncation-proof even if that cap ever grows. */
     char buf[BEDREST_VERSION_STR_MAX_LEN + 16];
     snprintf(buf, sizeof(buf), "%s", bedrest_ota_current_version());
     mqtt_publish_retained(s_topic_state_firmware_ver, buf);
@@ -268,17 +291,21 @@ static void mqtt_publish_ota_state(void) {
 }
 
 /** Progress callback for bedrest_ota_install: republish the percent sensor
- *  at most every 5% so a 1MB+ download doesn't flood the broker. */
+ *  at most every OTA_PROGRESS_PUBLISH_STEP% so a 1MB+ download doesn't flood
+ *  the broker. */
 static void ota_progress_cb(size_t written, size_t total, void *ctx) {
     (void)ctx;
     if (total == 0) {
         return;
     }
     int pct = (int)((written * 100) / total);
-    if (pct - s_ota_last_published_pct >= 5 || pct == 100) {
+    if (pct - s_ota_last_published_pct >= OTA_PROGRESS_PUBLISH_STEP ||
+        pct == 100 /* always publish the final value */) {
         s_ota_last_published_pct = pct;
         s_ota_progress_pct = pct;
-        char buf[16];
+        /* Sized for any int decimal form; the value itself is clamped to
+         * 0-100 by construction above. */
+        char buf[sizeof("-2147483648")];
         snprintf(buf, sizeof(buf), "%d", pct);
         mqtt_publish_retained(s_topic_state_ota_progress, buf);
     }
@@ -289,13 +316,13 @@ static void ota_progress_cb(size_t written, size_t total, void *ctx) {
 static void ota_install_task(void *arg) {
     s_ota_installing = true;
     s_ota_progress_pct = 0;
-    s_ota_last_published_pct = -100;
+    s_ota_last_published_pct = OTA_PROGRESS_NEVER;
     mqtt_publish_cmd_response("install_update", true, NULL);
 
     esp_err_t err = bedrest_ota_install(ota_progress_cb, NULL);
     if (err != ESP_OK) {
         s_ota_installing = false;
-        s_ota_progress_pct = -1;
+        s_ota_progress_pct = OTA_PROGRESS_IDLE;
         mqtt_publish_cmd_response("install_update", false,
                                   esp_err_to_name(err));
         vTaskDelete(NULL);
@@ -412,10 +439,20 @@ static void mqtt_start_watchdog(void) {
     xTaskCreate(motion_watchdog_task, "motion_wd", 3072, NULL, 4, NULL);
 }
 
+/* Latch bits for the position commands; the massage-command bits (0x10-0x80)
+ * only ever need "some massage motion is active", covered by
+ * MOTION_MASSAGE_MASK. Named here so the position-limit auto-stop below can
+ * reference them instead of bare hex values. */
+#define MOTION_BIT_HEADUP    0x01
+#define MOTION_BIT_HEADDOWN  0x02
+#define MOTION_BIT_FOOTUP    0x04
+#define MOTION_BIT_FOOTDOWN  0x08
+
 /** Bit index of a motion command in s_motion_active, or -1. */
 static int motion_bit(const char *cmd_name) {
     static const struct { const char *name; uint8_t bit; } bits[] = {
-        {"headup", 0x01}, {"headdown", 0x02}, {"footup", 0x04}, {"footdown", 0x08},
+        {"headup", MOTION_BIT_HEADUP}, {"headdown", MOTION_BIT_HEADDOWN},
+        {"footup", MOTION_BIT_FOOTUP}, {"footdown", MOTION_BIT_FOOTDOWN},
         {"massageheadup", 0x10}, {"massageheaddown", 0x20},
         {"massagefootup", 0x40}, {"massagefootdown", 0x80},
     };
@@ -439,6 +476,10 @@ static void handle_command_json(const char *json) {
         mqtt_publish_cmd_response("?", false, "invalid json");
         return;
     }
+
+    /* Sized from the widest timeout bounds text; lives for the whole handler
+     * so `err` can point into it safely. */
+    char err_buf[sizeof("timeout_ms out of range (") + 10 + 1 + 10 + 2];
 
     const char *err = NULL;
     cJSON *cmd = cJSON_GetObjectItemCaseSensitive(root, "cmd");
@@ -481,11 +522,16 @@ static void handle_command_json(const char *json) {
         /* Optional motion timeout for hold-to-move commands. */
         unsigned timeout_ms = 0;
         cJSON *to = cJSON_GetObjectItemCaseSensitive(root, "timeout_ms");
-        if (to != NULL && cJSON_IsNumber(to) && to->valuedouble >= 200 &&
-            to->valuedouble <= 120000) {
+        if (to != NULL && cJSON_IsNumber(to) &&
+            to->valuedouble >= MOTION_TIMEOUT_MIN_MS &&
+            to->valuedouble <= MOTION_TIMEOUT_MAX_MS) {
             timeout_ms = (unsigned)to->valuedouble;
         } else if (to != NULL) {
-            err = "timeout_ms out of range (200-120000)";
+            bedrest_fmt_or_fail(err_buf, sizeof(err_buf),
+                                "timeout_ms out of range (%u-%u)",
+                                (unsigned)MOTION_TIMEOUT_MIN_MS,
+                                (unsigned)MOTION_TIMEOUT_MAX_MS);
+            err = err_buf;
         }
 
         /* Stop commands only clear latches; they are always valid and never
@@ -544,13 +590,22 @@ static void handle_command_json(const char *json) {
 
         if (err == NULL && bit >= 0) {
             /* Latch motion: record it and arm the watchdog. A later
-             * stopmotion/stopmassagemotion clears the matching bits. */
-            int idx = 0;
+             * stopmotion/stopmassagemotion clears the matching bits.
+             * `bit` is always one of MOTION_MAX_COMMANDS single bits (it
+             * comes from the motion_bit() table), so exactly one slot in
+             * s_motion_deadline[] matches; assert that rather than silently
+             * falling back to a wrong index. */
+            int idx = -1;
             for (int b = 0; b < MOTION_MAX_COMMANDS; b++) {
-                if (bit == (1u << b)) {
+                if (bit == (int)(1u << b)) {
                     idx = b;
                     break;
                 }
+            }
+            if (idx < 0) {
+                ESP_LOGE(TAG, "motion bit %d outside latch table", bit);
+                cJSON_Delete(root);
+                return;
             }
             unsigned eff_timeout = timeout_ms > 0
                                        ? timeout_ms
@@ -595,9 +650,10 @@ static void handle_motion_stop(const char *cmd_name) {
     portEXIT_CRITICAL(&s_motion_lock);
 }
 
-/** Publish one retained state topic with a bare numeric payload. */
+/** Publish one retained state topic with a bare numeric payload. Sized from
+ *  the widest uint32_t decimal form (UINT32_MAX = "4294967295") + NUL. */
 static void publish_state(const char *topic, uint32_t value) {
-    char buf[16];
+    char buf[sizeof("4294967295")];
     snprintf(buf, sizeof(buf), "%" PRIu32, value);
     mqtt_publish_retained(topic, buf);
 }
@@ -630,11 +686,15 @@ static void on_bed_status(const bedrest_status_t *st, void *ctx) {
     if (s_motion_active & MOTION_POSITION_MASK) {
         bool limit =
             /* headup drives head_pos up; headdown drives it down */
-            (st->head_pos >= 100 && (s_motion_active & 0x01)) ||
-            (st->head_pos <= 0 && (s_motion_active & 0x02)) ||
+            (st->head_pos >= BED_POSITION_MAX &&
+             (s_motion_active & MOTION_BIT_HEADUP)) ||
+            (st->head_pos <= BED_POSITION_MIN &&
+             (s_motion_active & MOTION_BIT_HEADDOWN)) ||
             /* footup drives foot_pos up; footdown drives it down */
-            (st->foot_pos >= 100 && (s_motion_active & 0x04)) ||
-            (st->foot_pos <= 0 && (s_motion_active & 0x08));
+            (st->foot_pos >= BED_POSITION_MAX &&
+             (s_motion_active & MOTION_BIT_FOOTUP)) ||
+            (st->foot_pos <= BED_POSITION_MIN &&
+             (s_motion_active & MOTION_BIT_FOOTDOWN));
         if (limit) {
             ESP_LOGI(TAG, "Position limit reached during motion; stopping");
             motion_stop_all("position limit reached");
@@ -698,15 +758,17 @@ static void mqtt_publish_ha_discovery(void) {
     e.attr = NULL;
     HA_PUBLISH("binary_sensor", "availability", "Bed Connectivity");
 
-    /* Number entities: positions and massage levels (sliders). */
+    /* Number entities: positions and massage levels (sliders). Ranges match
+     * the wire protocol limits enforced by bedrest_encode_arg() (see
+     * ARG_COMMANDS): position 0-100, massage level 0-10. */
     e.attr = "head_pos";
     e.min_val = 0;
-    e.max_val = 100;
+    e.max_val = BED_POSITION_MAX;
     HA_PUBLISH("number", "head_position", "Head Position");
     e.attr = "foot_pos";
     HA_PUBLISH("number", "foot_position", "Foot Position");
     e.attr = "head_massage";
-    e.max_val = 10;
+    e.max_val = BED_MASSAGE_MAX;
     HA_PUBLISH("number", "head_massage", "Head Massage");
     e.attr = "foot_massage";
     HA_PUBLISH("number", "foot_massage", "Foot Massage");
@@ -843,9 +905,12 @@ static void mqtt_start(void) {
         return; /* label unexpectedly too long; refuse to start MQTT */
     }
     cfg.credentials.client_id = s_client_id;
+    /* Availability payload: keep msg and msg_len derived from one literal so
+     * they can't drift apart (a wrong length silently truncates the will). */
+    static const char s_will_msg[] = "offline";
     cfg.session.last_will.topic = s_topic_avail;
-    cfg.session.last_will.msg = "offline";
-    cfg.session.last_will.msg_len = 7;
+    cfg.session.last_will.msg = s_will_msg;
+    cfg.session.last_will.msg_len = sizeof(s_will_msg) - 1;
     cfg.session.last_will.qos = 0;
     cfg.session.last_will.retain = 1;
 
@@ -918,7 +983,7 @@ void app_main(void) {
     mqtt_start();
     mqtt_start_watchdog();
 
-    uint8_t mac[6];
+    uint8_t mac[BEDREST_MAC_BYTES];
     if (!bedrest_config_mac_bytes(&s_cfg, mac)) {
         ESP_LOGE(TAG, "Invalid bed MAC: '%s'", s_cfg.bed_mac);
         return;

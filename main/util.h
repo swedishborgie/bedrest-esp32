@@ -11,6 +11,10 @@
 #include <stddef.h>
 #include <stdio.h>
 
+/** Length of a MAC address in bytes. Used for every raw-MAC buffer, copy and
+ *  comparison so no call site hardcodes the number. */
+#define BEDREST_MAC_BYTES 6
+
 /** Format into buf, returning false if the result would truncate. Internal
  *  buffers are sized for the validated input limits; this makes any future
  *  size change fail loudly instead of emitting a truncated value. */

@@ -30,9 +30,20 @@ static const ble_uuid128_t BED_CHAR_UUID =
     BLE_UUID128_INIT(0xe2, 0x5d, 0xd5, 0xc2, 0x85, 0x5f, 0xe0, 0xa3,
                      0x2e, 0x41, 0x79, 0xdc, 0x26, 0xf8, 0x79, 0x6a);
 
+/* Notification frame layout (Reverie protocol, from bedrest.js):
+ * 0x55 0x00 <head> <foot> <head_massage> <foot_massage> ... — the position
+ * frame is at least this long before the four payload bytes are read. */
+#define BED_FRAME_STATUS_MIN_LEN 9
+/* Offsets of the four status payload bytes within the 0x55 0x00 frame
+ * (after the two opcode bytes). */
+#define BED_FRAME_POS_HEAD         2
+#define BED_FRAME_POS_FOOT         3
+#define BED_FRAME_POS_HEAD_MASSAGE 4
+#define BED_FRAME_POS_FOOT_MASSAGE 5
+
 /* State kept across callbacks. */
 static struct {
-    uint8_t mac[6];
+    uint8_t mac[BEDREST_MAC_BYTES];
     /* Sized from the validated config limit (bedrest_config_label_valid), so
      * the strlcpy in bedrest_ble_start() can never truncate a real label. */
     char label[BEDREST_LABEL_MAX_LEN + 1];
@@ -45,11 +56,15 @@ static struct {
     bedrest_link_cb_t on_link;
 } s_bed;
 
+/* Largest notification we accept; longer frames are dropped rather than
+ * truncated (bed frames are < 10 bytes, so this is generous headroom). */
+#define BLE_NOTIFY_BUF_MAX 64
+
 /** Parse one notification payload and dispatch it. */
 static void parse_notification(const struct os_mbuf *om) {
-    uint8_t data[64];
+    uint8_t data[BLE_NOTIFY_BUF_MAX];
     int len = OS_MBUF_PKTLEN(om);
-    if (len <= 0 || len > (int)sizeof(data)) {
+    if (len <= 0 || (size_t)len > sizeof(data)) {
         return;
     }
     /* Single-mbuf notifications cover us: the bed frames are < 10 bytes.
@@ -61,19 +76,21 @@ static void parse_notification(const struct os_mbuf *om) {
     }
     os_mbuf_copydata(om, 0, len, data);
 
-    if (len < 2) {
+    if ((size_t)len < 2) { /* every frame needs at least the two opcode bytes */
         return;
     }
     if (data[0] == 0x56) {
         /* Version string: log only. */
         ESP_LOGI(TAG, "Bed version: %.*s", len - 1, &data[1]);
-    } else if (data[0] == 0x55 && data[1] == 0x00 && len >= 9) {
-        /* Position/vibration frame. */
+    } else if (data[0] == 0x55 && data[1] == 0x00 &&
+               (size_t)len >= BED_FRAME_STATUS_MIN_LEN) {
+        /* Position/vibration frame: payload bytes follow the two opcode
+         * bytes at fixed offsets. */
         bedrest_status_t status = {
-            .head_pos = data[2],
-            .foot_pos = data[3],
-            .head_massage = data[4],
-            .foot_massage = data[5],
+            .head_pos = data[BED_FRAME_POS_HEAD],
+            .foot_pos = data[BED_FRAME_POS_FOOT],
+            .head_massage = data[BED_FRAME_POS_HEAD_MASSAGE],
+            .foot_massage = data[BED_FRAME_POS_FOOT_MASSAGE],
         };
         if (s_bed.on_status != NULL) {
             s_bed.on_status(&status, s_bed.user_ctx);
@@ -87,8 +104,8 @@ static void parse_notification(const struct os_mbuf *om) {
 
 /** True if a (little-endian) NimBLE address matches the reversed config MAC. */
 static bool mac_reversed_eq(const uint8_t *nimble_addr, const uint8_t *config_mac) {
-    for (int i = 0; i < 6; i++) {
-        if (nimble_addr[i] != config_mac[5 - i]) {
+    for (size_t i = 0; i < BEDREST_MAC_BYTES; i++) {
+        if (nimble_addr[i] != config_mac[BEDREST_MAC_BYTES - 1 - i]) {
             return false;
         }
     }
@@ -169,7 +186,7 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg) {
         /* Only interested in our bed's MAC. NimBLE stores addresses
          * little-endian; accept both byte orders so the Kconfig MAC can be
          * written either way. */
-        if (memcmp(event->disc.addr.val, s_bed.mac, 6) == 0 ||
+        if (memcmp(event->disc.addr.val, s_bed.mac, sizeof(s_bed.mac)) == 0 ||
             mac_reversed_eq(event->disc.addr.val, s_bed.mac)) {
             ESP_LOGI(TAG, "Found bed %s, connecting", s_bed.label);
             struct ble_gap_conn_params conn_params = {
@@ -237,7 +254,9 @@ static void nimble_host_task(void *param) {
 esp_err_t bedrest_ble_start(const uint8_t bed_mac[6], const char *label,
                             bedrest_status_cb_t on_status, void *user_ctx,
                             bedrest_link_cb_t on_link) {
-    memcpy(s_bed.mac, bed_mac, 6);
+    /* The caller's buffer is BEDREST_MAC_BYTES (validated by
+     * bedrest_config_mac_bytes); copy exactly the shared constant. */
+    memcpy(s_bed.mac, bed_mac, sizeof(s_bed.mac));
     strlcpy(s_bed.label, label ? label : "bed", sizeof(s_bed.label));
     s_bed.on_status = on_status;
     s_bed.user_ctx = user_ctx;

@@ -8,6 +8,8 @@
 #include "nvs_flash.h"
 #include "nvs.h"
 
+#include "util.h"
+
 static const char *TAG = "config";
 
 #define NVS_NS "bedrest"
@@ -94,7 +96,7 @@ validate:
         ESP_LOGW(TAG, "Invalid label stored in NVS; re-provisioning required");
         return false;
     }
-    uint8_t mac[6];
+    uint8_t mac[BEDREST_MAC_BYTES];
     if (!bedrest_config_mac_bytes(cfg, mac)) {
         return false;
     }
@@ -152,15 +154,23 @@ bool bedrest_config_label_valid(const char *s) {
     return true;
 }
 
-bool bedrest_config_mac_bytes(const bedrest_config_t *cfg, uint8_t mac[6]) {
-    if (sscanf(cfg->bed_mac, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",
-               &mac[0], &mac[1], &mac[2], &mac[3], &mac[4], &mac[5]) != 6) {
+/* Format string stays in lockstep with BEDREST_MAC_BYTES: each "%hhx:"
+ * group is exactly 5 chars except the final "%hhx" (4), so the literal's
+ * length pins both the number of conversions and that none were dropped. */
+#define MAC_SCAN_FMT "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx"
+_Static_assert(sizeof(MAC_SCAN_FMT) - 1 == BEDREST_MAC_BYTES * 5 - 1,
+               "MAC_SCAN_FMT must have one %hhx per MAC byte");
+
+bool bedrest_config_mac_bytes(const bedrest_config_t *cfg, uint8_t mac[BEDREST_MAC_BYTES]) {
+    if (sscanf(cfg->bed_mac, MAC_SCAN_FMT,
+               &mac[0], &mac[1], &mac[2], &mac[3], &mac[4],
+               &mac[BEDREST_MAC_BYTES - 1]) != BEDREST_MAC_BYTES) {
         return false;
     }
     /* Reject trailing garbage ("AA:...:FF:11" etc.): only whitespace may
-     * follow the last byte. */
+     * follow the last byte. One ':' separator per byte pair. */
     const char *rest = cfg->bed_mac + strspn(cfg->bed_mac, " \t");
-    for (int i = 0; i < 5; i++) {
+    for (size_t i = 0; i < BEDREST_MAC_BYTES - 1; i++) {
         rest = strchr(rest, ':');
         if (rest == NULL) {
             return false;
