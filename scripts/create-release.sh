@@ -37,10 +37,15 @@ for candidate in "$GITHUB_SERVER_URL" "https://git.michaelpowers.net"; do
     echo "Probe ${candidate}/api/v1/version -> HTTP $code"
     if [ "$code" = "200" ]; then
         # Now try repo endpoint with auth
-        code=$(curl -s -o /dev/null -w '%{http_code}' \
+        RESP_FILE=$(mktemp)
+        code=$(curl -s -o "$RESP_FILE" -w '%{http_code}' \
             -H "Authorization: token ${TOKEN}" \
             "${candidate}/api/v1/repos/${REPO}" || true)
         echo "Probe ${candidate}/api/v1/repos/${REPO} -> HTTP $code"
+        if [ "$code" != "200" ]; then
+            echo "Response: $(head -c 500 "$RESP_FILE")"
+        fi
+        rm -f "$RESP_FILE"
         if [ "$code" = "200" ]; then
             API_ROOT="${candidate}/api/v1"
             break
