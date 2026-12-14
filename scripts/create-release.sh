@@ -16,10 +16,14 @@ if [ -z "$TOKEN" ]; then
     exit 1
 fi
 
-# Debug: print env vars that might be masked or wrong
-echo "GITHUB_SERVER_URL=${GITHUB_SERVER_URL:-<unset>}"
-echo "GITHUB_REPOSITORY=${GITHUB_REPOSITORY:-<unset>}"
-echo "GITHUB_REF=${GITHUB_REF:-<unset>}"
+# Debug: print env var NAMES that look auth/server related (values masked)
+echo "--- auth-related env var names ---"
+env | cut -d= -f1 | grep -iE 'token|auth|gitea|github|server|url' | sort | sed 's/^/  /' || true
+echo "--- lengths (not values) ---"
+for v in GITHUB_TOKEN GITEA_TOKEN TOKEN AUTH_TOKEN; do
+    eval "val=\$${v}"
+    if [ -n "$val" ]; then echo "  ${v}: *** (${#val} chars)"; else echo "  ${v}: *** set"; fi
+done
 
 # The repo owner/name is masked in GITHUB_REPOSITORY and git remote URL
 # inside act runners. Hardcode it since we know the repo.
