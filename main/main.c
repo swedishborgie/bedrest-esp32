@@ -121,6 +121,10 @@ static bool s_motion_timer_running;
  * event task, read/cleared from the watchdog task and the NimBLE host task. */
 static portMUX_TYPE s_motion_lock = portMUX_INITIALIZER_UNLOCKED;
 
+/* Largest command payload we accept; oversized or fragmented messages are
+ * rejected rather than reassembled (see MQTT_EVENT_DATA below). */
+#define CMD_MAX_LEN 192
+
 /* Topic buffers sized for the longest label (31 chars) plus the longest
  * suffix, so -Wformat-truncation is satisfied without runtime checks. */
 static char s_topic_base[40];    /* bedrest/<label> */
@@ -158,21 +162,34 @@ static void mqtt_publish_retained(const char *topic, const char *payload) {
 
 /** Publish a command ack/error on cmd/response (retained per command name is
  *  not possible with one topic; we publish non-retained and rely on HA's
- *  event/log visibility plus state feedback for confirmation). */
-static void mqtt_publish_cmd_response(const char *cmd, bool ok, const char *error) {
+ *  event/log visibility plus state feedback for confirmation).
+ *
+ *  Built with cJSON so attacker-controlled command names/errors can never
+ *  break out of their JSON string. Returns false if the response could not
+ *  be serialized (nothing is published in that case). */
+static bool mqtt_publish_cmd_response(const char *cmd, bool ok, const char *error) {
     if (s_mqtt == NULL) {
-        return;
+        return false;
     }
-    char resp[128];
-    int n;
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
+        return false;
+    }
+    cJSON_AddItemToObject(root, "cmd", cJSON_CreateString(cmd != NULL ? cmd : "?"));
+    cJSON_AddBoolToObject(root, "ok", ok);
     if (error != NULL) {
-        n = snprintf(resp, sizeof(resp),
-                     "{\"cmd\":\"%s\",\"ok\":false,\"error\":\"%s\"}", cmd, error);
-    } else {
-        n = snprintf(resp, sizeof(resp), "{\"cmd\":\"%s\",\"ok\":%s}",
-                     cmd, ok ? "true" : "false");
+        cJSON_AddStringToObject(root, "error", error);
     }
-    esp_mqtt_client_publish(s_mqtt, s_topic_resp, resp, n, 0, 0);
+    char *resp = cJSON_PrintUnformatted(root);
+    bool sent = false;
+    if (resp != NULL) {
+        /* Publish exactly the serialized bytes; passing 0 lets esp-mqtt
+         * strlen it, which is safe because cJSON NUL-terminates. */
+        sent = esp_mqtt_client_publish(s_mqtt, s_topic_resp, resp, 0, 0, 0) >= 0;
+        free(resp);
+    }
+    cJSON_Delete(root);
+    return sent;
 }
 
 /** Publish availability online/offline (retained). */
@@ -589,11 +606,27 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
         break;
     }
     case MQTT_EVENT_DATA: {
-        char data[192];
-        int copy = ev->data_len < (int)sizeof(data) - 1
-                       ? ev->data_len : (int)sizeof(data) - 1;
-        memcpy(data, ev->data, copy);
-        data[copy] = '\0';
+        /* Command payloads are tiny (< 64 bytes in practice). Anything
+         * larger is rejected rather than silently truncated, so a split or
+         * oversized message fails loudly instead of parsing as "invalid
+         * json". esp-mqtt delivers longer messages in multiple events; we
+         * deliberately don't reassemble (no legitimate command needs it). */
+        if (ev->total_data_len <= 0 || ev->total_data_len >= CMD_MAX_LEN) {
+            ESP_LOGW(TAG, "Rejecting MQTT command of %d bytes", ev->total_data_len);
+            mqtt_publish_cmd_response("?", false, "payload too large");
+            break;
+        }
+        if (ev->current_data_offset != 0 || ev->data_len < ev->total_data_len) {
+            /* Fragmented delivery: we don't reassemble (no legitimate command
+             * needs it), so the message simply never parses. Log once per
+             * stray chunk and move on. */
+            ESP_LOGW(TAG, "Ignoring fragmented MQTT command (%d of %d bytes)",
+                     ev->data_len, ev->total_data_len);
+            break;
+        }
+        char data[CMD_MAX_LEN];
+        memcpy(data, ev->data, ev->data_len);
+        data[ev->data_len] = '\0';
         handle_command_json(data);
         break;
     }
@@ -644,8 +677,21 @@ void app_main(void) {
         return; /* portal task reboots us after save */
     }
 
-    ESP_LOGI(TAG, "Loaded config: ssid='%s' mqtt='%s' bed=%s label='%s'",
-             s_cfg.ssid, s_cfg.mqtt_uri, s_cfg.bed_mac, s_cfg.label);
+    /* Log the broker host only: mqtt_uri may carry embedded credentials
+     * (mqtt://user:***@host) and must not end up in serial logs. */
+    char uri_host[64];
+    strlcpy(uri_host, s_cfg.mqtt_uri, sizeof(uri_host));
+    char *scheme = strstr(uri_host, "://");
+    if (scheme != NULL) {
+        scheme += 3;
+        char *at = strchr(scheme, '@');
+        if (at != NULL) {
+            *at = '\0'; /* strip user:pass */
+        }
+        strlcpy(uri_host, scheme, sizeof(uri_host));
+    }
+    ESP_LOGI(TAG, "Loaded config: ssid='%s' mqtt_host='%s' bed=%s label='%s'",
+             s_cfg.ssid, uri_host, s_cfg.bed_mac, s_cfg.label);
 
     if (!wifi_start_sta()) {
         ESP_LOGW(TAG, "Falling back to setup portal");

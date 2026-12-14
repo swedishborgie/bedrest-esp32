@@ -5,11 +5,13 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 
 ## test: Build and run host-side protocol unit tests (no ESP-IDF needed).
+## Uses the vendored cJSON copy in test/vendor/cjson (same version IDF ships).
 test:
 	@echo "→ Running protocol unit tests..."
 	cc -Wall -Wextra -Werror -I components/bedrest_protocol/include -I main \
+		-I test/vendor/cjson \
 		test/test_bed_command.c components/bedrest_protocol/bed_command.c \
-		main/ha_discovery.c \
+		main/ha_discovery.c test/vendor/cjson/cJSON.c \
 		-o /tmp/test_bed_command
 	/tmp/test_bed_command
 

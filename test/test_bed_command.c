@@ -15,6 +15,7 @@
 #include <inttypes.h>
 
 #include "bedrest_protocol.h"
+#include "cJSON.h"
 #include "ha_discovery.h"
 
 static int g_failures;
@@ -340,6 +341,94 @@ static void test_ha_discovery_select_and_availability(void) {
                 ha_discovery_config(out, sizeof(out), &e) == 0);
 }
 
+/* ---- JSON escaping / injection safety (cJSON-based discovery) ---- */
+
+/** Parse `doc` and verify every string value is well-formed enough that a
+ *  naive quote-injection can't terminate it early. We assert the document
+ *  parses as valid JSON, which is the real guarantee: any unescaped quote
+ *  in a value would make cJSON_Parse fail or mis-parse. */
+static void test_ha_discovery_escaping(void) {
+    char out[HA_DISCOVERY_MAX_LEN];
+
+    /* Hostile label with quotes, backslashes and control characters. */
+    ha_discovery_entity_t e = {
+        .base_topic = "bedrest/evil\"\\\u0001",
+        .component = "button",
+        .object_id = "cmd\"x",
+        .name = "Bad \"name\" \\ \n",
+        .device_id = "dev\"id",
+        .device_name = "dn\"me",
+    };
+    size_t n = ha_discovery_config(out, sizeof(out), &e);
+    expect_true("escape: produced output", n > 0);
+    /* The whole document must re-parse as valid JSON. */
+    cJSON *doc = cJSON_Parse(out);
+    expect_true("escape: doc parses", doc != NULL);
+    if (doc != NULL) {
+        const cJSON *name = cJSON_GetObjectItemCaseSensitive(doc, "name");
+        expect_true("escape: name round-trips",
+                    cJSON_IsString(name) &&
+                    strcmp(name->valuestring, e.name) == 0);
+        const cJSON *dev = cJSON_GetObjectItemCaseSensitive(doc, "dev");
+        expect_true("escape: dev present", dev != NULL);
+        if (dev != NULL) {
+            const cJSON *ids = cJSON_GetObjectItemCaseSensitive(dev, "ids");
+            expect_true("escape: ids round-trip",
+                        cJSON_IsArray(ids) && cJSON_GetArraySize(ids) == 1 &&
+                        strcmp(cJSON_GetArrayItem(ids, 0)->valuestring,
+                               e.device_id) == 0);
+        }
+        cJSON_Delete(doc);
+    }
+
+    /* Button payload with a quote in the object id must stay one string. */
+    e.object_id = "a\"b";
+    n = ha_discovery_config(out, sizeof(out), &e);
+    expect_true("escape: button with quote produced output", n > 0);
+    doc = cJSON_Parse(out);
+    expect_true("escape: button doc parses", doc != NULL);
+    if (doc != NULL) {
+        const cJSON *pl = cJSON_GetObjectItemCaseSensitive(doc, "pl_cmd");
+        expect_true("escape: pl_cmd is string", cJSON_IsString(pl));
+        if (cJSON_IsString(pl)) {
+            /* The inner payload must itself be valid JSON. */
+            cJSON *inner = cJSON_Parse(pl->valuestring);
+            expect_true("escape: inner payload parses", inner != NULL);
+            if (inner != NULL) {
+                const cJSON *cmd =
+                    cJSON_GetObjectItemCaseSensitive(inner, "cmd");
+                expect_true("escape: inner cmd round-trips",
+                            cJSON_IsString(cmd) &&
+                            strcmp(cmd->valuestring, "a\"b") == 0);
+                cJSON_Delete(inner);
+            }
+        }
+        cJSON_Delete(doc);
+    }
+
+    /* Select options_json that is valid JSON but contains quotes/backslashes. */
+    e.component = "select";
+    e.object_id = "sel";
+    e.options_json = "[\"a\\\"b\",\"c\\\\d\"]"; /* ["a\"b","c\\d"] */
+    n = ha_discovery_config(out, sizeof(out), &e);
+    expect_true("escape: select produced output", n > 0);
+    doc = cJSON_Parse(out);
+    expect_true("escape: select doc parses", doc != NULL);
+    if (doc != NULL) {
+        const cJSON *opts = cJSON_GetObjectItemCaseSensitive(doc, "options");
+        expect_true("escape: options array",
+                    cJSON_IsArray(opts) && cJSON_GetArraySize(opts) == 2 &&
+                    strcmp(cJSON_GetArrayItem(opts, 0)->valuestring,
+                           "a\"b") == 0);
+        cJSON_Delete(doc);
+    }
+
+    /* Non-array options_json must still be rejected. */
+    e.options_json = "{\"a\":1}";
+    expect_true("escape: object options rejected",
+                ha_discovery_config(out, sizeof(out), &e) == 0);
+}
+
 int main(void) {
     test_fixed_commands();
     test_all_fixed_commands_match_js();
@@ -351,6 +440,7 @@ int main(void) {
     test_ha_discovery_number();
     test_ha_discovery_button();
     test_ha_discovery_select_and_availability();
+    test_ha_discovery_escaping();
     if (g_failures) {
         printf("%d test failure(s).\n", g_failures);
         return 1;

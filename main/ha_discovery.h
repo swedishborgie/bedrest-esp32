@@ -19,8 +19,9 @@
  *                    pl_tpl. No state topic (the bed doesn't report presets).
  *   - binary_sensor: state `<base>/availability`, online/offline payloads.
  *
- * Depends only on stdio/string (no esp-mqtt, no cJSON), so it can be
- * unit-tested on the host alongside the protocol encoder.
+ * Uses cJSON for document building/escaping. On the device this is IDF's
+ * `json` component; host unit tests link a vendored copy of the same cJSON
+ * (test/vendor/cjson) so no ESP-IDF is needed to run them.
  */
 #pragma once
 

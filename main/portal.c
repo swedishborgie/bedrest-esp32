@@ -13,6 +13,7 @@
 #include "esp_netif.h"
 #include "esp_http_server.h"
 #include "esp_mac.h"
+#include "cJSON.h"
 
 #include "lwip/sockets.h"
 #include "lwip/netdb.h"
@@ -122,11 +123,13 @@ static esp_err_t handle_scan(httpd_req_t *req) {
         return send_response(req, "application/json", "[]", -1);
     }
 
-    /* Deduplicate: keep one entry per SSID. */
-    static char out[1200];
-    int len = snprintf(out, sizeof(out), "[");
-    bool first = true;
-    for (uint16_t i = 0; i < num && len < (int)sizeof(out) - 48; i++) {
+    /* Deduplicate: keep one entry per SSID. Built with cJSON so arbitrary
+     * (potentially hostile) neighbor SSIDs are properly escaped. */
+    cJSON *arr = cJSON_CreateArray();
+    if (arr == NULL) {
+        return send_response(req, "application/json", "[]", -1);
+    }
+    for (uint16_t i = 0; i < num; i++) {
         const char *ssid = (const char *)ap_records[i].ssid;
         if (ssid[0] == '\0') {
             continue;
@@ -141,11 +144,74 @@ static esp_err_t handle_scan(httpd_req_t *req) {
         if (dup) {
             continue;
         }
-        len += snprintf(out + len, sizeof(out) - len, "%s\"%s\"", first ? "" : ",", ssid);
-        first = false;
+        /* cJSON escapes the string when printing; cap list length so a
+         * wall of SSIDs can't overflow the output buffer. */
+        if (cJSON_GetArraySize(arr) >= 16 ||
+            !cJSON_AddItemToArray(arr, cJSON_CreateString(ssid))) {
+            break;
+        }
     }
-    snprintf(out + len, sizeof(out) - len, "]");
-    return send_response(req, "application/json", out, len);
+    char *json = cJSON_PrintUnformatted(arr);
+    cJSON_Delete(arr);
+    if (json == NULL) {
+        return send_response(req, "application/json", "[]", -1);
+    }
+    /* httpd_resp_send copies the payload before returning, so it is safe to
+     * free `json` right after. */
+    esp_err_t err2 = send_response(req, "application/json", json, -1);
+    free(json);
+    return err2;
+}
+
+/** True if `s` is a safe MQTT-topic-safe / HA-device-id-safe label. */
+static bool label_is_valid(const char *s) {
+    size_t len = strlen(s);
+    if (len == 0 || len > 31) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        char c = s[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/** Read up to sizeof(buf)-1 bytes of the request body; returns bytes read,
+ *  or -1 if the body is larger than the buffer (callers then reject). */
+static int read_body(httpd_req_t *req, char *buf, size_t buf_size) {
+    int total = req->content_len;
+    if (total < 0 || (size_t)total >= buf_size) {
+        return -1;
+    }
+    int received = 0;
+    while (received < total) {
+        int r = httpd_req_recv(req, buf + received, total - received);
+        if (r <= 0) {
+            break; /* client hung up or error */
+        }
+        received += r;
+    }
+    if (received != total) {
+        return -1;
+    }
+    buf[received] = '\0';
+    return received;
+}
+
+/** Extract one required/optional string field into dst (bounded). Missing or
+ *  non-string fields leave dst untouched (caller pre-zeroed cfg). */
+static bool get_field_str(const cJSON *obj, const char *key, char *dst,
+                          size_t dst_size) {
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (item == NULL || !cJSON_IsString(item)) {
+        return false;
+    }
+    strlcpy(dst, item->valuestring, dst_size); /* silently truncates long input */
+    return true;
 }
 
 static esp_err_t handle_save(httpd_req_t *req) {
@@ -155,47 +221,35 @@ static esp_err_t handle_save(httpd_req_t *req) {
     }
 
     char buf[1024];
-    int total = req->content_len;
-    int received = 0;
-    while (received < total && received < (int)sizeof(buf) - 1) {
-        int r = httpd_req_recv(req, buf + received, total - received);
-        if (r <= 0) {
-            break;
-        }
-        received += r;
+    if (read_body(req, buf, sizeof(buf)) < 0) {
+        return send_response(req, "application/json",
+                             "{\"ok\":false,\"error\":\"body too large\"}", -1);
     }
-    buf[received] = '\0';
 
-    /* Minimal flat-JSON extraction: the form sends one level of strings. */
+    /* Parse the form's flat JSON object properly: escaped characters in
+     * values (e.g. a WiFi password containing quotes) survive intact, and
+     * malformed bodies are rejected instead of half-parsed. */
+    cJSON *root = cJSON_Parse(buf);
+    if (root == NULL || !cJSON_IsObject(root)) {
+        return send_response(req, "application/json",
+                             "{\"ok\":false,\"error\":\"invalid json\"}", -1);
+    }
+
     bedrest_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
 
-#define GET_STR(field, key)                                            \
-    do {                                                              \
-        const char *needle = "\"" key "\":\"";                        \
-        char *p = strstr(buf, needle);                               \
-        if (p != NULL) {                                              \
-            p += strlen(needle);                                      \
-            char *end = strchr(p, '"');                              \
-            if (end != NULL && (size_t)(end - p) < sizeof(cfg.field)) { \
-                memcpy(cfg.field, p, (size_t)(end - p));             \
-                cfg.field[end - p] = '\0';                           \
-            }                                                         \
-        }                                                             \
-    } while (0)
-
-    GET_STR(ssid, "ssid");
-    GET_STR(pass, "pass");
-    GET_STR(mqtt_uri, "mqtt_uri");
-    GET_STR(mqtt_user, "mqtt_user");
-    GET_STR(mqtt_pass, "mqtt_pass");
-    GET_STR(bed_mac, "bed_mac");
-    GET_STR(label, "label");
-#undef GET_STR
+    get_field_str(root, "ssid", cfg.ssid, sizeof(cfg.ssid));
+    get_field_str(root, "pass", cfg.pass, sizeof(cfg.pass));
+    get_field_str(root, "mqtt_uri", cfg.mqtt_uri, sizeof(cfg.mqtt_uri));
+    get_field_str(root, "mqtt_user", cfg.mqtt_user, sizeof(cfg.mqtt_user));
+    get_field_str(root, "mqtt_pass", cfg.mqtt_pass, sizeof(cfg.mqtt_pass));
+    get_field_str(root, "bed_mac", cfg.bed_mac, sizeof(cfg.bed_mac));
+    get_field_str(root, "label", cfg.label, sizeof(cfg.label));
+    cJSON_Delete(root);
 
     uint8_t mac[6];
     if (cfg.ssid[0] == '\0' || cfg.mqtt_uri[0] == '\0' ||
-        !bedrest_config_mac_bytes(&cfg, mac)) {
+        !bedrest_config_mac_bytes(&cfg, mac) || !label_is_valid(cfg.label)) {
         return send_response(req, "application/json",
                              "{\"ok\":false,\"error\":\"invalid fields\"}", -1);
     }
@@ -224,7 +278,10 @@ static void dns_answer(uint8_t *pkt, int len) {
     }
     struct dns_header *hdr = (struct dns_header *)pkt;
     uint16_t qdcount = ntohs(hdr->qd_count);
-    if (qdcount == 0) {
+    /* Captive-portal probes always ask exactly one question; anything else
+     * is not something we need to answer (and multi-question packets would
+     * need per-answer bounds checks we don't bother with). */
+    if (qdcount != 1) {
         return;
     }
 
@@ -246,11 +303,14 @@ static void dns_answer(uint8_t *pkt, int len) {
     }
 done_names:
     if (q > end) {
-        return;
+        return; /* malformed question name */
     }
 
     uint8_t resp[512];
-    if ((size_t)(q - pkt) + 16 > sizeof(resp)) {
+    /* The response mirrors the query up to q, then appends exactly one
+     * 14-byte answer record (C0 0C pointer + type/class/ttl/rdlen/rdata).
+     * Bound-check before writing, not after. */
+    if ((size_t)(q - pkt) + 14 > sizeof(resp)) {
         return;
     }
     memcpy(resp, pkt, (size_t)(q - pkt));

@@ -69,6 +69,10 @@ validate:
     if (cfg->mqtt_uri[0] == '\0') {
         return false;
     }
+    if (!bedrest_config_label_valid(cfg->label)) {
+        ESP_LOGW(TAG, "Invalid label stored in NVS; re-provisioning required");
+        return false;
+    }
     uint8_t mac[6];
     if (!bedrest_config_mac_bytes(cfg, mac)) {
         return false;
@@ -106,9 +110,43 @@ esp_err_t bedrest_config_erase(void) {
     return err;
 }
 
+bool bedrest_config_label_valid(const char *s) {
+    if (s == NULL) {
+        return false;
+    }
+    size_t len = strlen(s);
+    if (len == 0 || len > 31) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        char c = s[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool bedrest_config_mac_bytes(const bedrest_config_t *cfg, uint8_t mac[6]) {
     if (sscanf(cfg->bed_mac, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",
                &mac[0], &mac[1], &mac[2], &mac[3], &mac[4], &mac[5]) != 6) {
+        return false;
+    }
+    /* Reject trailing garbage ("AA:...:FF:11" etc.): only whitespace may
+     * follow the last byte. */
+    const char *rest = cfg->bed_mac + strspn(cfg->bed_mac, " \t");
+    for (int i = 0; i < 5; i++) {
+        rest = strchr(rest, ':');
+        if (rest == NULL) {
+            return false;
+        }
+        rest++;
+    }
+    rest += strspn(rest, "0123456789abcdefABCDEF");
+    rest += strspn(rest, " \t");
+    if (*rest != '\0') {
         return false;
     }
     return true;

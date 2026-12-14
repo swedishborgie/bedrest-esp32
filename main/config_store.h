@@ -39,3 +39,8 @@ esp_err_t bedrest_config_erase(void);
 
 /** Parse cfg->bed_mac into 6 bytes; returns true on success. */
 bool bedrest_config_mac_bytes(const bedrest_config_t *cfg, uint8_t mac[6]);
+
+/** True if `s` is a valid bed label: 1-31 chars of [A-Za-z0-9_-]. Labels
+ *  flow into MQTT topics, the client id and HA device ids, so anything else
+ *  risks topic/wildcard injection. */
+bool bedrest_config_label_valid(const char *s);
