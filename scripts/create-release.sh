@@ -21,6 +21,8 @@ if [ -z "$TOKEN" ]; then
     exit 1
 fi
 echo "Token length: ${#TOKEN} chars"
+echo "Token prefix: ${TOKEN:0:4}"
+echo "RELEASE_TOKEN env set: ${#RELEASE_TOKEN}"
 
 # Determine a working API root. GITHUB_SERVER_URL inside act may be the
 # in-cluster service URL; probe candidates and pick the first that answers.
