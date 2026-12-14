@@ -50,14 +50,18 @@ jobs:
         docker cp $CID:/src/build/partition_table/partition-table.bin build/partition_table/
         docker cp $CID:/src/build/ota_data_initial.bin build/
         # Merge all images into one file flashable at offset 0x0 (no IDF needed).
-        docker run --rm -v "$PWD/build:/out" bedrest-firmware:${{ steps.version.outputs.version }} \
-          bash -c ". \$IDF_PATH/export.sh >/dev/null && esptool.py --chip esp32s3 merge_bin \
-            -o /out/bedrest-esp32-merged.bin --flash_mode dio --flash_freq 80m --flash_size 8MB \
-            0x0 build/bootloader/bootloader.bin \
-            0x8000 build/partition_table/partition-table.bin \
-            0xf000 build/ota_data_initial.bin \
-            0x20000 build/bedrest-esp32.bin"
-        docker rm $CID
+        # Bind mounts don't work in this act setup (see comment above), so run
+        # the merge inside $CID and docker cp the result back out — a transient
+        # `docker run --rm` would discard the merged file with its filesystem.
+        docker start $CID
+        docker exec $CID bash -c ". \$IDF_PATH/export.sh >/dev/null && cd /src/build && esptool.py --chip esp32s3 merge_bin \
+          -o bedrest-esp32-merged.bin --flash_mode dio --flash_freq 80m --flash_size 8MB \
+          0x0 bootloader/bootloader.bin \
+          0x8000 partition_table/partition-table.bin \
+          0xf000 ota_data_initial.bin \
+          0x20000 bedrest-esp32.bin"
+        docker cp $CID:/src/build/bedrest-esp32-merged.bin build/
+        docker rm -f $CID
 
     - name: Print firmware info
       run: |
