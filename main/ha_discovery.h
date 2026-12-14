@@ -18,6 +18,8 @@
  *                    sent back as {"cmd":"<object_id>","value":<option>} via
  *                    pl_tpl. No state topic (the bed doesn't report presets).
  *   - binary_sensor: state `<base>/availability`, online/offline payloads.
+ *   - text_sensor:   state `<base>/state/<text_attr>`, verbatim payload
+ *                    (used for firmware version / OTA progress).
  *
  * Uses cJSON for document building/escaping. On the device this is IDF's
  * `json` component; host unit tests link a vendored copy of the same cJSON
@@ -37,7 +39,8 @@ extern "C" {
 /** One entity's discovery configuration input. */
 typedef struct {
     const char *base_topic;   /**< bedrest/<label>; topics are ~-relative. */
-    const char *component;    /**< "number", "button", "select", "binary_sensor". */
+    const char *component;    /**< "number", "button", "select", "binary_sensor",
+                                 "text_sensor". */
     const char *object_id;    /**< unique within the device (snake_case). */
     const char *name;         /**< friendly name shown in HA. */
     const char *attr;         /**< number: state attribute name (head_pos, ...). */

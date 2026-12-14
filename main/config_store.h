@@ -19,6 +19,10 @@ typedef struct {
     char mqtt_pass[64];  /* may be empty */
     char bed_mac[18];    /* "AA:BB:CC:DD:EE:FF" */
     char label[32];      /* bed label used in MQTT topics */
+    char ota_url_base[160]; /* Gitea release base URL, e.g.
+                               https://git.example/api/v1/repos/OWNER/REPO/
+                               releases/download; empty disables OTA checks */
+    char ota_token[64];  /* optional read-only token for private repos */
 } bedrest_config_t;
 
 /** Initialize NVS (flash init + partition check). Call once at boot. */

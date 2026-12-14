@@ -18,6 +18,10 @@
 #include "lwip/sockets.h"
 #include "lwip/netdb.h"
 
+/* The AP's own address, cached at portal start so dns_answer can hand out a
+ * usable IP (the SoftAP default 192.168.4.1 unless configured otherwise). */
+static uint32_t s_ap_ip = 0;
+
 /* Minimal DNS header (wire format), defined locally because lwip's own
  * dns_hdr_s is only present when the DNS client is enabled. */
 struct dns_header {
@@ -67,6 +71,11 @@ static const char HTML_PAGE[] =
 "<label>Bed MAC address<input name='bed_mac' placeholder='AA:BB:CC:DD:EE:FF'>"
 "<p class='hint'>Printed on the bed controller / see bedrest docs.</p></label>"
 "<label>Bed label<input name='label' value='bed1'></label>"
+"<p class='hint'>OTA (optional): base URL of your Gitea releases API, e.g. "
+"https://git.example/api/v1/repos/OWNER/REPO/releases — leave blank to "
+"disable firmware updates.</p>"
+"<label>Firmware update base URL<input name='ota_url_base' placeholder='https://git.example/api/v1/repos/OWNER/REPO/releases'></label>"
+"<label>Firmware update token (optional)<input name='ota_token' type='password' placeholder='read-only PAT for private repos'></label>"
 "<button type='submit'>Save &amp; reboot</button>"
 "</form>"
 "<div id='msg'></div>"
@@ -84,7 +93,8 @@ static const char HTML_PAGE[] =
 "  fetch('/save',{method:'POST',body:JSON.stringify({"
 "    ssid:ssid,pass:fd.get('pass'),mqtt_uri:fd.get('mqtt_uri'),"
 "    mqtt_user:fd.get('mqtt_user'),mqtt_pass:fd.get('mqtt_pass'),"
-"    bed_mac:fd.get('bed_mac'),label:fd.get('label')})})"
+"    bed_mac:fd.get('bed_mac'),label:fd.get('label'),"
+"    ota_url_base:fd.get('ota_url_base'),ota_token:fd.get('ota_token')})})"
 "  .then(r=>r.json()).then(j=>{"
 "    const m=document.getElementById('msg');m.style.display='block';"
 "    if(j.ok){m.textContent='Saved! Device is rebooting...';m.style.background='#dfd';}"
@@ -163,23 +173,6 @@ static esp_err_t handle_scan(httpd_req_t *req) {
     return err2;
 }
 
-/** True if `s` is a safe MQTT-topic-safe / HA-device-id-safe label. */
-static bool label_is_valid(const char *s) {
-    size_t len = strlen(s);
-    if (len == 0 || len > 31) {
-        return false;
-    }
-    for (size_t i = 0; i < len; i++) {
-        char c = s[i];
-        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                  (c >= '0' && c <= '9') || c == '_' || c == '-';
-        if (!ok) {
-            return false;
-        }
-    }
-    return true;
-}
-
 /** Read up to sizeof(buf)-1 bytes of the request body; returns bytes read,
  *  or -1 if the body is larger than the buffer (callers then reject). */
 static int read_body(httpd_req_t *req, char *buf, size_t buf_size) {
@@ -252,6 +245,10 @@ static esp_err_t handle_save(httpd_req_t *req) {
     too_long |= get_field_str(root, "mqtt_pass", cfg.mqtt_pass, sizeof(cfg.mqtt_pass)) < 0;
     too_long |= get_field_str(root, "bed_mac", cfg.bed_mac, sizeof(cfg.bed_mac)) < 0;
     too_long |= get_field_str(root, "label", cfg.label, sizeof(cfg.label)) < 0;
+    too_long |= get_field_str(root, "ota_url_base", cfg.ota_url_base,
+                              sizeof(cfg.ota_url_base)) < 0;
+    too_long |= get_field_str(root, "ota_token", cfg.ota_token,
+                              sizeof(cfg.ota_token)) < 0;
     cJSON_Delete(root);
 
     if (too_long) {
@@ -261,7 +258,8 @@ static esp_err_t handle_save(httpd_req_t *req) {
 
     uint8_t mac[6];
     if (cfg.ssid[0] == '\0' || cfg.mqtt_uri[0] == '\0' ||
-        !bedrest_config_mac_bytes(&cfg, mac) || !label_is_valid(cfg.label)) {
+        !bedrest_config_mac_bytes(&cfg, mac) ||
+        !bedrest_config_label_valid(cfg.label)) {
         return send_response(req, "application/json",
                              "{\"ok\":false,\"error\":\"invalid fields\"}", -1);
     }
@@ -277,6 +275,35 @@ static esp_err_t handle_save(httpd_req_t *req) {
     send_response(req, "application/json", "{\"ok\":true}", -1);
     xEventGroupSetBits(s_portal_done, PORTAL_DONE_BIT);
     return ESP_OK;
+}
+
+/* ---- Captive-portal probe redirects (iOS / Android / Windows) ----
+ *
+ * The DNS hijack below sends every lookup to the AP's own IP, so these OS
+ * probe URLs reach us and we answer with what each OS expects: a 302 to the
+ * canonical success URL makes iOS/Android show the "network available" page,
+ * and matching the exact expected body makes Windows NCSI report success. */
+static esp_err_t redirect_to(httpd_req_t *req, const char *url) {
+    httpd_resp_set_status(req, "302 Found");
+    httpd_resp_set_hdr(req, "Location", url);
+    return httpd_resp_send(req, NULL, 0);
+}
+
+static esp_err_t handle_hotspot_detect(httpd_req_t *req) {
+    return redirect_to(req, "http://captive.apple.com/hotspot-detect.html");
+}
+
+/* Android: probe expects HTTP 204 No Content. */
+static esp_err_t handle_generate_204(httpd_req_t *req) {
+    httpd_resp_set_status(req, "204 No Content");
+    return httpd_resp_send(req, NULL, 0);
+}
+
+/* Windows NCSI: /connecttest.txt expects this exact body with a 200. */
+static esp_err_t handle_connecttest(httpd_req_t *req) {
+    static const char ok_body[] = "Microsoft Connect Test";
+    httpd_resp_set_type(req, "text/plain");
+    return httpd_resp_send(req, (const char *)ok_body, sizeof(ok_body) - 1);
 }
 
 /* ---- DNS hijack (captive portal detection) ---- */
@@ -344,7 +371,12 @@ done_names:
         memcpy(a, &cls, 2); a += 2;
         memcpy(a, &ttl, 4); a += 4;
         memcpy(a, &rdlen, 2); a += 2;
-        memset(a, 0, 4); a += 4; /* 0.0.0.0 */
+        /* Answer with the AP's own address so OS probes land on our httpd
+         * (see redirect handlers above). Fall back to 0.0.0.0 if unknown —
+         * still triggers captive-portal detection, just without the HTTP
+         * handshake that iOS needs. */
+        uint32_t ip = s_ap_ip != 0 ? s_ap_ip : 0;
+        memcpy(a, &ip, 4); a += 4;
     }
 
     struct sockaddr_in dst;
@@ -394,6 +426,19 @@ static void dns_task(void *arg) {
 /* ---- portal task ---- */
 
 static void portal_task(void *arg) {
+    /* Cache the AP address for DNS answers; must run after
+     * esp_netif_create_default_wifi_ap() assigned it. */
+    esp_netif_t *ap_netif = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+    if (ap_netif != NULL) {
+        esp_netif_ip_info_t ip;
+        if (esp_netif_get_ip_info(ap_netif, &ip) == ESP_OK &&
+            ip.ip.addr != 0) {
+            s_ap_ip = ip.ip.addr;
+            ESP_LOGI(TAG, "Captive portal DNS answers point at " IPSTR,
+                     IP2STR(&ip.ip));
+        }
+    }
+
     httpd_handle_t server = NULL;
     httpd_config_t http_cfg = HTTPD_DEFAULT_CONFIG();
     http_cfg.lru_purge_enable = true;
@@ -407,6 +452,10 @@ static void portal_task(void *arg) {
         {"/", HTTP_GET, handle_root, NULL},
         {"/scan", HTTP_GET, handle_scan, NULL},
         {"/save", HTTP_POST, handle_save, NULL},
+        /* OS captive-portal detection probes. */
+        {"/hotspot-detect.html", HTTP_GET, handle_hotspot_detect, NULL},
+        {"/generate_204", HTTP_GET, handle_generate_204, NULL},
+        {"/connecttest.txt", HTTP_GET, handle_connecttest, NULL},
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
         httpd_register_uri_handler(server, &uris[i]);

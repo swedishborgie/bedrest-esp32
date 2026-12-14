@@ -9,8 +9,9 @@ COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 test:
 	@echo "→ Running protocol unit tests..."
 	cc -Wall -Wextra -Werror -I components/bedrest_protocol/include -I main \
-		-I test/vendor/cjson \
+		-I components/ota_update/include -I test/vendor/cjson \
 		test/test_bed_command.c components/bedrest_protocol/bed_command.c \
+		components/ota_update/src/version_compare.c \
 		main/ha_discovery.c test/vendor/cjson/cJSON.c \
 		-o /tmp/test_bed_command
 	/tmp/test_bed_command

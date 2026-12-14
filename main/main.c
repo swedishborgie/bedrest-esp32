@@ -26,6 +26,8 @@
 
 #include "bedrest_protocol.h"
 #include "ble_bed.h"
+#include "ota_update.h"
+#include "util.h"
 #include "config_store.h"
 #include "ha_discovery.h"
 #include "portal.h"
@@ -137,6 +139,10 @@ static char s_topic_state_head_pos[64];
 static char s_topic_state_foot_pos[64];
 static char s_topic_state_head_massage[64];
 static char s_topic_state_foot_massage[64];
+/* OTA state topics (HA-facing): current/latest version + install progress. */
+static char s_topic_state_firmware_ver[64];
+static char s_topic_state_latest_ver[64];
+static char s_topic_state_ota_progress[64];
 
 /** Format into buf, failing loudly on truncation. Topic buffers are sized
  *  for the max label (31 chars) + longest suffix; this check exists so a
@@ -173,6 +179,15 @@ static bool mqtt_topics_init(void) {
     ok &= fmt_or_fail(s_topic_state_foot_massage,
                       sizeof(s_topic_state_foot_massage),
                       "%s/state/foot_massage", s_topic_base);
+    ok &= fmt_or_fail(s_topic_state_firmware_ver,
+                      sizeof(s_topic_state_firmware_ver),
+                      "%s/state/firmware_version", s_topic_base);
+    ok &= fmt_or_fail(s_topic_state_latest_ver,
+                      sizeof(s_topic_state_latest_ver),
+                      "%s/state/latest_version", s_topic_base);
+    ok &= fmt_or_fail(s_topic_state_ota_progress,
+                      sizeof(s_topic_state_ota_progress),
+                      "%s/state/ota_progress", s_topic_base);
     return ok;
 }
 
@@ -222,6 +237,104 @@ static void mqtt_publish_availability(bool online) {
 
 static void motion_stop_all(const char *reason);
 static void handle_motion_stop(const char *cmd_name);
+
+/* ---- OTA state (HA-facing) ---- */
+static volatile int s_ota_progress_pct = -1; /* -1 = idle/unknown */
+static int s_ota_last_published_pct = -100;  /* throttling for progress_cb */
+static bool s_ota_installing;
+
+/** Publish OTA status to HA: current version sensor plus a progress sensor
+ *  while an install is running. */
+static void mqtt_publish_ota_state(void) {
+    if (s_mqtt == NULL) {
+        return;
+    }
+    char buf[24];
+    snprintf(buf, sizeof(buf), "%s", bedrest_ota_current_version());
+    mqtt_publish_retained(s_topic_state_firmware_ver, buf);
+
+    if (s_ota_progress_pct >= 0) {
+        snprintf(buf, sizeof(buf), "%d", s_ota_progress_pct);
+        mqtt_publish_retained(s_topic_state_ota_progress, buf);
+    }
+}
+
+/** Progress callback for bedrest_ota_install: republish the percent sensor
+ *  at most every 5% so a 1MB+ download doesn't flood the broker. */
+static void ota_progress_cb(size_t written, size_t total, void *ctx) {
+    (void)ctx;
+    if (total == 0) {
+        return;
+    }
+    int pct = (int)((written * 100) / total);
+    if (pct - s_ota_last_published_pct >= 5 || pct == 100) {
+        s_ota_last_published_pct = pct;
+        s_ota_progress_pct = pct;
+        char buf[16];
+        snprintf(buf, sizeof(buf), "%d", pct);
+        mqtt_publish_retained(s_topic_state_ota_progress, buf);
+    }
+}
+
+/** Install task body: download + validate the new image, then reboot.
+ *  Runs on its own task so the MQTT event loop stays responsive. */
+static void ota_install_task(void *arg) {
+    s_ota_installing = true;
+    s_ota_progress_pct = 0;
+    s_ota_last_published_pct = -100;
+    mqtt_publish_cmd_response("install_update", true, NULL);
+
+    esp_err_t err = bedrest_ota_install(ota_progress_cb, NULL);
+    if (err != ESP_OK) {
+        s_ota_installing = false;
+        s_ota_progress_pct = -1;
+        mqtt_publish_cmd_response("install_update", false,
+                                  esp_err_to_name(err));
+        vTaskDelete(NULL);
+        return;
+    }
+    mqtt_publish_cmd_response("install_update", true, "rebooting");
+    vTaskDelay(pdMS_TO_TICKS(1000)); /* let the ack publish */
+    esp_restart();
+}
+
+/** Handle an MQTT ota command: check_update or install_update. */
+static void handle_ota_command(const char *cmd_name) {
+    if (!bedrest_ota_enabled()) {
+        mqtt_publish_cmd_response(cmd_name, false,
+                                  "no OTA base URL configured");
+        return;
+    }
+    if (strcmp(cmd_name, "check_update") == 0) {
+        char latest[48] = {0};
+        bedrest_ota_check_result_t r = bedrest_ota_check(latest, sizeof(latest));
+        mqtt_publish_retained(s_topic_state_latest_ver,
+                              r == BEDREST_OTA_UPDATE_ERROR ? "error" : latest);
+        if (r == BEDREST_OTA_UPDATE_AVAILABLE) {
+            mqtt_publish_cmd_response(cmd_name, true, "update available");
+        } else if (r == BEDREST_OTA_UPDATE_NONE) {
+            mqtt_publish_cmd_response(cmd_name, true, "up to date");
+        } else {
+            mqtt_publish_cmd_response(cmd_name, false, "check failed");
+        }
+        return;
+    }
+    if (strcmp(cmd_name, "install_update") == 0) {
+        if (s_ota_installing) {
+            mqtt_publish_cmd_response(cmd_name, false,
+                                      "install already in progress");
+            return;
+        }
+        /* Install runs on its own task; it reboots on success. */
+        BaseType_t ok = xTaskCreate(ota_install_task, "ota_inst", 8192, NULL, 6,
+                                    NULL);
+        if (ok != pdPASS) {
+            mqtt_publish_cmd_response(cmd_name, false, "task create failed");
+        }
+        return;
+    }
+    mqtt_publish_cmd_response(cmd_name, false, "unknown ota command");
+}
 
 /** Send a fixed or parameterized bed command packet over BLE. */
 static esp_err_t bedrest_send_command(const char *cmd_name, bool has_value,
@@ -376,6 +489,17 @@ static void handle_command_json(const char *json) {
              strcmp(cmd_name, "stopmassage") == 0)) {
             handle_motion_stop(cmd_name);
             mqtt_publish_cmd_response(cmd_name, true, NULL);
+            cJSON_Delete(root);
+            return;
+        }
+
+        /* OTA commands: check/install firmware from the configured release
+         * feed. Dispatched before bed-command lookup so they never collide
+         * with the bed protocol surface. */
+        if (err == NULL &&
+            (strcmp(cmd_name, "check_update") == 0 ||
+             strcmp(cmd_name, "install_update") == 0)) {
+            handle_ota_command(cmd_name);
             cJSON_Delete(root);
             return;
         }
@@ -613,6 +737,20 @@ static void mqtt_publish_ha_discovery(void) {
     e.options_json = "[\"65\",\"66\",\"67\",\"68\"]";
     HA_PUBLISH("select", "fullbodymassage", "Full Body Massage");
 
+    /* OTA status text sensors: current firmware version, latest release seen
+     * by the last check_update, and install progress percent. Buttons below
+     * trigger check/install; publishing is retained so HA re-reads on boot. */
+    e.attr = "firmware_version";
+    HA_PUBLISH("text_sensor", "firmware_version", "Firmware Version");
+    e.attr = "latest_version";
+    HA_PUBLISH("text_sensor", "latest_version", "Latest Firmware");
+    e.attr = "ota_progress";
+    HA_PUBLISH("text_sensor", "ota_progress", "OTA Progress");
+
+    /* OTA command buttons. */
+    HA_PUBLISH("button", "check_update", "Check for Update");
+    HA_PUBLISH("button", "install_update", "Install Update");
+
 #undef HA_PUBLISH
     ESP_LOGI(TAG, "Published Home Assistant discovery configs");
 }
@@ -634,6 +772,9 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
          * bed is unreachable we must not claim online. */
         mqtt_publish_availability(bedrest_ble_connected());
         mqtt_publish_ha_discovery();
+        /* Announce current firmware so the version sensor has a value even
+         * before any check_update runs. */
+        mqtt_publish_ota_state();
         break;
     }
     case MQTT_EVENT_DATA: {
@@ -725,6 +866,25 @@ void app_main(void) {
         }
         strlcpy(uri_host, scheme, sizeof(uri_host));
     }
+    /* OTA feed: fixed base URL (+ optional token) from NVS; empty disables
+     * update checks. The token never reaches the logs. */
+    bedrest_ota_init(s_cfg.ota_url_base, s_cfg.ota_token);
+    if (bedrest_ota_enabled()) {
+        char ota_host[64];
+        strlcpy(ota_host, s_cfg.ota_url_base, sizeof(ota_host));
+        char *osheme = strstr(ota_host, "://");
+        if (osheme != NULL) {
+            osheme += 3;
+            char *oslash = strchr(osheme, '/');
+            if (oslash != NULL) {
+                *oslash = '\0';
+            }
+            ESP_LOGI(TAG, "OTA enabled; release host '%s'", osheme);
+        }
+    } else {
+        ESP_LOGI(TAG, "OTA disabled (no ota_url_base configured)");
+    }
+
     ESP_LOGI(TAG, "Loaded config: ssid='%s' mqtt_host='%s' bed=%s label='%s'",
              s_cfg.ssid, uri_host, s_cfg.bed_mac, s_cfg.label);
 

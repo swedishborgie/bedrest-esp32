@@ -11,4 +11,5 @@ idf_component_register(
         bt
         esp_http_server
         bedrest_protocol
+        ota_update
 )

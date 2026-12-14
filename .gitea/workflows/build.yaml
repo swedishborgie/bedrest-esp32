@@ -8,14 +8,8 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v4
 
-    - name: Run protocol unit tests
-      run: |
-        cc -Wall -Wextra -Werror \
-           -I components/bedrest_protocol/include \
-           test/test_bed_command.c \
-           components/bedrest_protocol/bed_command.c \
-           -o /tmp/test_bed
-        /tmp/test_bed
+    - name: Run unit tests (same command as `make test` locally)
+      run: make test
 
   build-firmware:
     needs: test

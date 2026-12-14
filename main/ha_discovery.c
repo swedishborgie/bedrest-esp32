@@ -8,17 +8,11 @@
 #include <string.h>
 
 #include "cJSON.h"
+#include "util.h"
 
-/** Format into buf, returning false if the result would truncate. Internal
- *  buffers are sized for the validated input limits; this makes any future
- *  size change fail loudly instead of emitting a truncated config. */
-static bool fmt_or_fail(char *buf, size_t size, const char *fmt, ...) {
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(buf, size, fmt, ap);
-    va_end(ap);
-    return n >= 0 && (size_t)n < size;
-}
+/* fmt_or_fail: see util.h. Internal buffers are sized for the validated input
+ * limits; truncation fails loudly instead of emitting a truncated config. */
+#define fmt_or_fail(buf, size, ...) bedrest_fmt_or_fail(buf, size, __VA_ARGS__)
 
 /** Build one discovery config document with cJSON so every free-form string
  *  (name, object id, device fields) is escaped by the library. `out` receives
@@ -93,6 +87,16 @@ size_t ha_discovery_config(char *out, size_t out_size,
             ok = cJSON_AddStringToObject(root, "cmd_t", "~/cmd") &&
                  cJSON_AddItemToObject(root, "options", options) &&
                  cJSON_AddStringToObject(root, "pl_tpl", tpl);
+        }
+    } else if (ok && strcmp(e->component, "text_sensor") == 0) {
+        /* Verbatim state topic; the firmware publishes plain strings.
+         * `attr` names the state attribute (firmware_version, ...). */
+        if (e->attr == NULL) {
+            ok = false;
+        } else {
+            char stat_t[64];
+            ok = fmt_or_fail(stat_t, sizeof(stat_t), "~/state/%s", e->attr);
+            ok = ok && cJSON_AddStringToObject(root, "stat_t", stat_t);
         }
     } else if (ok && strcmp(e->component, "binary_sensor") == 0) {
         /* Availability: retained online/offline on the availability topic. */

@@ -27,4 +27,22 @@ add_compile_definitions(
     BEDREST_FIRMWARE_VERSION="${BEDREST_VERSION}"
     BEDREST_GIT_COMMIT="${BEDREST_COMMIT}")
 
-project(bedrest-esp32)
+# Stamp a version into the ESP-IDF app image header (esp_app_desc_t), which
+# esp_ota_get_app_description() / bedrest_ota_current_version() read back for
+# OTA comparisons. Without this the image carries the default "1" and every
+# release would look newer.
+#
+# `git describe` output like "v0.2.0-2-g6ace185" or "...-dirty" is not valid
+# semver, so extract just the leading X.Y.Z base tag: a build taken shortly
+# after v0.2.0 then compares *equal* to release v0.2.0 and is only offered an
+# update when a newer tag exists. Untagged repos fall back to the IDF default.
+set(BEDREST_IMAGE_VERSION "")
+if(BEDREST_VERSION MATCHES "^v?([0-9]+\.[0-9]+\.[0-9]+)")
+    set(BEDREST_IMAGE_VERSION "${CMAKE_MATCH_1}")
+endif()
+
+if(BEDREST_IMAGE_VERSION)
+    project(bedrest-esp32 VERSION ${BEDREST_IMAGE_VERSION})
+else()
+    project(bedrest-esp32)
+endif()

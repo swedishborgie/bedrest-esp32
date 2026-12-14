@@ -1,0 +1,245 @@
+/**
+ * Private OTA updates from a self-hosted Gitea instance.
+ *
+ * Flow: query the releases API for the latest tag, compare against the build-
+ * stamped version (pure comparison below, host-unit-testable), then stream
+ * the release's `bedrest-esp32.bin` asset through esp_https_ota into the idle
+ * OTA slot. The base URL and optional token are fixed in NVS; callers can
+ * trigger check/install but cannot redirect the device at arbitrary URLs.
+ */
+#include "ota_update.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#include "esp_log.h"
+#include "esp_app_desc.h"
+#include "esp_http_client.h"
+#include "esp_https_ota.h"
+#include "cJSON.h"
+#include "ota_update_version.h"
+
+static const char *TAG = "ota";
+
+#define OTA_BASE_URL_MAX 160
+#define OTA_TOKEN_MAX    64
+/* Gitea API responses for /releases/latest are small JSON documents. */
+#define OTA_API_BUF_SIZE 1024
+
+static struct {
+    char base_url[OTA_BASE_URL_MAX];
+    char token[OTA_TOKEN_MAX];
+} s_ota;
+
+esp_err_t bedrest_ota_init(const char *base_url, const char *token) {
+    memset(&s_ota, 0, sizeof(s_ota));
+    if (base_url != NULL) {
+        strlcpy(s_ota.base_url, base_url, sizeof(s_ota.base_url));
+        /* Trim a trailing slash so URL construction below is uniform. */
+        size_t n = strlen(s_ota.base_url);
+        while (n > 0 && s_ota.base_url[n - 1] == '/') {
+            s_ota.base_url[--n] = '\0';
+        }
+    }
+    if (token != NULL) {
+        strlcpy(s_ota.token, token, sizeof(s_ota.token));
+    }
+    return ESP_OK;
+}
+
+bool bedrest_ota_enabled(void) {
+    return s_ota.base_url[0] != '\0';
+}
+
+const char *bedrest_ota_current_version(void) {
+    const esp_app_desc_t *desc = esp_app_get_description();
+    if (desc == NULL || desc->version[0] == '\0') {
+        /* Should never happen on a real image, but version comparison must
+         * not dereference NULL; an empty string sorts as "oldest" and simply
+         * means no update is offered. */
+        static const char unknown[] = "0.0.0";
+        return unknown;
+    }
+    return desc->version;
+}
+
+/* Version comparison itself lives in version_compare.c (pure, host-testable).
+ * The header above declares bedrest_ota_compare_versions(). */
+
+/* ---- Gitea API interaction ---- */
+
+/** Build "<base><suffix>" into buf; returns false on truncation. */
+static bool ota_url(char *buf, size_t size, const char *suffix) {
+    int n = snprintf(buf, size, "%s%s", s_ota.base_url, suffix);
+    return n > 0 && (size_t)n < size;
+}
+
+/** esp_https_ota hook: attach the configured bearer token right after the HTTP
+ *  client is initialised, so private-repo downloads authenticate without
+ *  embedding credentials in the URL. */
+static esp_err_t ota_https_client_init_cb(esp_http_client_handle_t client) {
+    if (s_ota.token[0] == '\0') {
+        return ESP_OK;
+    }
+    char auth_hdr[OTA_TOKEN_MAX + 16];
+    snprintf(auth_hdr, sizeof(auth_hdr), "Bearer %s", s_ota.token);
+    return esp_http_client_set_header(client, "Authorization", auth_hdr);
+}
+
+/** Fetch a URL into buf (NUL-terminated). Returns ESP_OK with the body on
+ *  HTTP 200; otherwise ESP_FAIL (status/transport errors logged). Sends the
+ *  configured bearer token when one is set. */
+static esp_err_t ota_http_get(char *buf, size_t buf_size, const char *url) {
+    esp_http_client_config_t cfg = {0};
+    cfg.url = url;
+    cfg.timeout_ms = 15000;
+
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (client == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (s_ota.token[0] != '\0') {
+        char auth_hdr[OTA_TOKEN_MAX + 16];
+        snprintf(auth_hdr, sizeof(auth_hdr), "Bearer %s", s_ota.token);
+        esp_http_client_set_header(client, "Authorization", auth_hdr);
+    }
+
+    esp_err_t err = esp_http_client_open(client, 0);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "HTTP open failed: %s", esp_err_to_name(err));
+        esp_http_client_cleanup(client);
+        return ESP_FAIL;
+    }
+    int status = esp_http_client_fetch_headers(client);
+    if (status != 200) {
+        ESP_LOGW(TAG, "GET %s -> HTTP %d", url, status);
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        return ESP_FAIL;
+    }
+    int n = esp_http_client_read_response(client, buf, (int)buf_size - 1);
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+    if (n <= 0) {
+        return ESP_FAIL;
+    }
+    buf[n] = '\0';
+    return ESP_OK;
+}
+
+/** Extract the release tag from a Gitea /releases/latest JSON document.
+ *  Returns true and fills `out` on success. */
+static bool ota_parse_latest_tag(const char *json, char *out, size_t out_size) {
+    cJSON *root = cJSON_Parse(json);
+    if (root == NULL) {
+        return false;
+    }
+    const cJSON *tag = cJSON_GetObjectItemCaseSensitive(root, "tag_name");
+    bool ok = cJSON_IsString(tag) && tag->valuestring[0] != '\0' &&
+              strlen(tag->valuestring) < out_size;
+    if (ok) {
+        /* strlcpy takes a non-const dest but also reads src; the source is
+         * const here, so copy explicitly rather than casting away const. */
+        memcpy(out, tag->valuestring, strlen(tag->valuestring));
+        out[strlen(tag->valuestring)] = '\0';
+    }
+    cJSON_Delete(root);
+    return ok;
+}
+
+bedrest_ota_check_result_t bedrest_ota_check(char *latest, size_t out_size) {
+    if (!bedrest_ota_enabled()) {
+        return BEDREST_OTA_UPDATE_ERROR;
+    }
+    char url[OTA_BASE_URL_MAX + 32];
+    if (!ota_url(url, sizeof(url), "/releases/latest")) {
+        return BEDREST_OTA_UPDATE_ERROR;
+    }
+    char body[OTA_API_BUF_SIZE];
+    if (ota_http_get(body, sizeof(body), url) != ESP_OK) {
+        return BEDREST_OTA_UPDATE_ERROR;
+    }
+    char tag[48];
+    if (!ota_parse_latest_tag(body, tag, sizeof(tag))) {
+        ESP_LOGW(TAG, "Could not parse tag_name from releases API response");
+        return BEDREST_OTA_UPDATE_ERROR;
+    }
+    strlcpy(latest, tag, out_size);
+    int cmp = bedrest_ota_compare_versions(
+        bedrest_ota_current_version(), latest);
+    ESP_LOGI(TAG, "current=%s latest=%s (%s)",
+             bedrest_ota_current_version(), latest,
+             cmp < 0 ? "update available"
+                     : (cmp > 0 ? "ahead of release" : "up to date"));
+    return cmp < 0 ? BEDREST_OTA_UPDATE_AVAILABLE : BEDREST_OTA_UPDATE_NONE;
+}
+
+esp_err_t bedrest_ota_install(void (*on_progress)(size_t, size_t, void *),
+                              void *ctx) {
+    if (!bedrest_ota_enabled()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* Resolve the latest release tag first so we download exactly one asset. */
+    char url[OTA_BASE_URL_MAX + 64];
+    if (!ota_url(url, sizeof(url), "/releases/latest")) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    char body[OTA_API_BUF_SIZE];
+    if (ota_http_get(body, sizeof(body), url) != ESP_OK) {
+        return ESP_FAIL;
+    }
+    char tag[48];
+    if (!ota_parse_latest_tag(body, tag, sizeof(tag))) {
+        return ESP_FAIL;
+    }
+
+    /* Download URL: <base>/releases/download/<tag>/bedrest-esp32.bin — the
+     * same asset name CI attaches in scripts/create-release.sh. */
+    if (!ota_url(url, sizeof(url), "/releases/download/")) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    size_t used = strlen(url);
+    int n = snprintf(url + used, sizeof(url) - used, "%s/bedrest-esp32.bin", tag);
+    if (n <= 0 || (size_t)n >= sizeof(url) - used) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    ESP_LOGI(TAG, "Installing firmware from %s", url);
+
+    esp_http_client_config_t http_cfg = {0};
+    http_cfg.url = url;
+    http_cfg.timeout_ms = 30000;
+
+    esp_https_ota_config_t ota_cfg = {0};
+    ota_cfg.http_config = &http_cfg;
+    /* Token injection happens inside the init callback (see above). */
+    ota_cfg.http_client_init_cb = ota_https_client_init_cb;
+
+    esp_https_ota_handle_t handle = NULL;
+    esp_err_t err = esp_https_ota_begin(&ota_cfg, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "OTA begin failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    int total = esp_https_ota_get_image_size(handle);
+    while (true) {
+        err = esp_https_ota_perform(handle);
+        if (err == ESP_ERR_HTTPS_OTA_IN_PROGRESS) {
+            if (on_progress != NULL && total > 0) {
+                on_progress((size_t)esp_https_ota_get_image_len_read(handle),
+                            (size_t)total, ctx);
+            }
+            continue;
+        }
+        break;
+    }
+    esp_https_ota_finish(handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "OTA failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    ESP_LOGI(TAG, "OTA image written and validated; reboot to activate");
+    return ESP_OK;
+}

@@ -17,6 +17,9 @@
 #include "bedrest_protocol.h"
 #include "cJSON.h"
 #include "ha_discovery.h"
+/* Pure OTA version comparison (components/ota_update/src/version_compare.c
+ * is compiled into this test too; see Makefile). */
+#include "ota_update_version.h"
 
 static int g_failures;
 
@@ -429,6 +432,33 @@ static void test_ha_discovery_escaping(void) {
                 ha_discovery_config(out, sizeof(out), &e) == 0);
 }
 
+/* ---- OTA version comparison (pure function from ota_update component) ---- */
+static void test_ota_version_compare(void) {
+    /* Linked from components/ota_update/src/version_compare.c (pure C). */
+
+    expect_true("ota: equal versions", bedrest_ota_compare_versions("0.1.42", "v0.1.42") == 0);
+    expect_true("ota: newer patch",
+                bedrest_ota_compare_versions("0.1.41", "0.1.42") < 0);
+    expect_true("ota: older patch",
+                bedrest_ota_compare_versions("0.1.43", "0.1.42") > 0);
+    expect_true("ota: newer minor",
+                bedrest_ota_compare_versions("0.1.99", "0.2.0") < 0);
+    expect_true("ota: newer major",
+                bedrest_ota_compare_versions("0.9.9", "1.0.0") < 0);
+    expect_true("ota: v-prefix tags compare equal to plain",
+                bedrest_ota_compare_versions("v1.2.3", "1.2.3") == 0);
+    /* Malformed input must never look newer than a valid version. */
+    expect_true("ota: malformed current never newer",
+                bedrest_ota_compare_versions("garbage", "0.1.0") <= 0);
+    expect_true("ota: malformed tag never triggers update",
+                bedrest_ota_compare_versions("0.1.0", "not-a-version") > 0);
+    expect_true("ota: both malformed = equal",
+                bedrest_ota_compare_versions("junk", "more-junk") == 0);
+    /* Two-digit components must not confuse the parser. */
+    expect_true("ota: 0.10 > 0.9",
+                bedrest_ota_compare_versions("0.9.0", "0.10.0") < 0);
+}
+
 int main(void) {
     test_fixed_commands();
     test_all_fixed_commands_match_js();
@@ -441,6 +471,7 @@ int main(void) {
     test_ha_discovery_button();
     test_ha_discovery_select_and_availability();
     test_ha_discovery_escaping();
+    test_ota_version_compare();
     if (g_failures) {
         printf("%d test failure(s).\n", g_failures);
         return 1;
