@@ -42,23 +42,39 @@ static const char *TAG = "bedrest";
 
 static EventGroupHandle_t s_wifi_events;
 static bedrest_config_t s_cfg;
+/** Consecutive STA connect failures; reset on every successful IP lease. */
 static int s_connect_failures;
+/** Set once the initial STA connection succeeds. The give-up-to-portal
+ *  budget only applies before that: afterwards a disconnect means a transient
+ *  AP outage and we must keep retrying forever, not strand the bridge. */
+static bool s_wifi_established;
 
 /* ---- WiFi (STA) ---- */
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data) {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
-        if (++s_connect_failures >= WIFI_MAX_RETRIES) {
+        s_connect_failures++;
+        /* Only the initial-connection phase gives up: exhausting the budget
+         * there means the credentials/AP are wrong, so fall back to the setup
+         * portal. Once established, retry indefinitely (the counter is reset
+         * on GOT_IP, so it counts consecutive failures only). */
+        if (!s_wifi_established && s_connect_failures >= WIFI_MAX_RETRIES) {
             ESP_LOGW(TAG, "WiFi connect failed %d times; entering setup portal",
                      s_connect_failures);
             xEventGroupSetBits(s_wifi_events, WIFI_GIVEUP_BIT); /* give up */
             return;
         }
-        ESP_LOGW(TAG, "WiFi disconnected (attempt %d/%d), retrying",
-                 s_connect_failures, WIFI_MAX_RETRIES);
+        if (s_wifi_established) {
+            ESP_LOGW(TAG, "WiFi disconnected; retrying (%d consecutive failures)",
+                     s_connect_failures);
+        } else {
+            ESP_LOGW(TAG, "WiFi disconnected (attempt %d/%d), retrying",
+                     s_connect_failures, WIFI_MAX_RETRIES);
+        }
         esp_wifi_connect();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        s_connect_failures = 0; /* fresh budget after every successful lease */
         xEventGroupSetBits(s_wifi_events, WIFI_CONNECTED_BIT);
         ip_event_got_ip_t *ip_evt = (ip_event_got_ip_t *)data;
         ESP_LOGI(TAG, "Got IP: " IPSTR, IP2STR(&ip_evt->ip_info.ip));
@@ -97,6 +113,7 @@ static bool wifi_start_sta(void) {
                                            WIFI_CONNECTED_BIT | WIFI_GIVEUP_BIT,
                                            pdFALSE, pdFALSE, portMAX_DELAY);
     if (bits & WIFI_CONNECTED_BIT) {
+        s_wifi_established = true; /* from now on, never give up on disconnects */
         return true;
     }
 
@@ -177,10 +194,16 @@ void app_main(void) {
         return;
     }
 
-    if (!mqtt_service_start(s_cfg.label, s_cfg.mqtt_uri, s_cfg.mqtt_user,
-                            s_cfg.mqtt_pass)) {
-        ESP_LOGE(TAG, "MQTT service failed to start");
-        return;
+    /* Retry instead of stranding the device: a failed client init/start is
+     * usually transient (memory pressure) or a broker URI problem the user
+     * can fix via the portal after re-provisioning. Either way, keeping
+     * retrying beats sitting idle until the next power cycle. BLE starts
+     * only after MQTT is up so the availability callback always has a
+     * client to publish to. */
+    while (!mqtt_service_start(s_cfg.label, s_cfg.mqtt_uri, s_cfg.mqtt_user,
+                               s_cfg.mqtt_pass)) {
+        ESP_LOGE(TAG, "MQTT service failed to start; retrying in 30s");
+        vTaskDelay(pdMS_TO_TICKS(30000));
     }
 
     uint8_t mac[BEDREST_MAC_BYTES];
