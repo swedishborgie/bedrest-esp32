@@ -16,18 +16,30 @@ if [ -z "$TOKEN" ]; then
     exit 1
 fi
 
+# Debug: print env vars that might be masked or wrong
+echo "GITHUB_SERVER_URL=${GITHUB_SERVER_URL:-<unset>}"
+echo "GITHUB_REPOSITORY=${GITHUB_REPOSITORY:-<unset>}"
+echo "GITHUB_REF=${GITHUB_REF:-<unset>}"
+
 # Determine a working API root. GITHUB_SERVER_URL inside act may be the
 # in-cluster service URL; probe candidates and pick the first that answers.
 API_ROOT=""
 for candidate in "$GITHUB_SERVER_URL" "https://git.michaelpowers.net"; do
     [ -z "$candidate" ] && continue
+    # Try a simple version endpoint first (no auth needed)
     code=$(curl -s -o /dev/null -w '%{http_code}' \
-        -H "Authorization: token ${TOKEN}" \
-        "${candidate}/api/v1/repos/${REPO}" || true)
-    echo "Probe ${candidate}/api/v1/repos/${REPO} -> HTTP $code"
+        "${candidate}/api/v1/version" || true)
+    echo "Probe ${candidate}/api/v1/version -> HTTP $code"
     if [ "$code" = "200" ]; then
-        API_ROOT="${candidate}/api/v1"
-        break
+        # Now try repo endpoint with auth
+        code=$(curl -s -o /dev/null -w '%{http_code}' \
+            -H "Authorization: token ${TOKEN}" \
+            "${candidate}/api/v1/repos/${REPO}" || true)
+        echo "Probe ${candidate}/api/v1/repos/${REPO} -> HTTP $code"
+        if [ "$code" = "200" ]; then
+            API_ROOT="${candidate}/api/v1"
+            break
+        fi
     fi
 done
 if [ -z "$API_ROOT" ]; then
