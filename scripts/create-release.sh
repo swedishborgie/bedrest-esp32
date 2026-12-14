@@ -1,68 +1,35 @@
 #!/bin/sh
 # Create a Gitea release for the current tag and attach firmware binaries.
-# Requires one of: GITEA_TOKEN *** secret), GITHUB_TOKEN (injected).
+# Auth: GITEA_TOKEN / GITHUB_TOKEN (the per-task token Gitea injects; the
+# build-firmware job declares `permissions: contents: write` so it can write
+# releases).
 set -e
 
 TAG_NAME="${GITHUB_REF#refs/tags/}"
-REPO="${GITHUB_REPOSITORY}"
 VERSION="${BUILD_VERSION:-dev}"
 SHA="${GITHUB_SHA}"
 
-# Pick an auth token (never print values)
-TOKEN="***
-[ -z "$TOKEN" ] && TOKEN="***
+# The repo owner/name is masked in GITHUB_REPOSITORY inside act runners,
+# so hardcode it (one repo per workflow).
+REPO="swedishborgie/bedrest-esp32"
+
+TOKEN="***"
+[ -z "$TOKEN" ] && TOKEN="***"
 if [ -z "$TOKEN" ]; then
-    echo "::error::No API token available. Add a GITEA_TOKEN repo secret."
+    echo "::error::No API token available (GITEA_TOKEN/GITHUB_TOKEN unset)."
     exit 1
 fi
-
-# Debug: print env var NAMES that look auth/server related (values masked)
-echo "--- auth-related env var names ---"
-env | cut -d= -f1 | grep -iE 'token|auth|gitea|github|server|url' | sort | sed 's/^/  /' || true
-echo "--- lengths (not values) ---"
-for v in GITHUB_TOKEN GITEA_TOKEN TOKEN AUTH_TOKEN; do
-    eval "val=\$${v}"
-    if [ -n "$val" ]; then echo "  ${v}: *** (${#val} chars)"; else echo "  ${v}: *** set"; fi
-done
-
-# The repo owner/name is masked in GITHUB_REPOSITORY and git remote URL
-# inside act runners. Hardcode it since we know the repo.
-REPO="swedishborgie/bedrest-esp32"
-echo "Using repo: ${REPO}"
+echo "Token length: ${#TOKEN} chars"
 
 # Determine a working API root. GITHUB_SERVER_URL inside act may be the
 # in-cluster service URL; probe candidates and pick the first that answers.
 API_ROOT=""
 for candidate in "$GITHUB_SERVER_URL" "https://git.michaelpowers.net"; do
     [ -z "$candidate" ] && continue
-    # Try a simple version endpoint first (no auth needed)
     code=$(curl -s -o /dev/null -w '%{http_code}' \
         "${candidate}/api/v1/version" || true)
     echo "Probe ${candidate}/api/v1/version -> HTTP $code"
-    if [ "$code" = "200" ]; then
-        # Now try repo endpoint with auth
-        # Isolate the failure: unauthenticated repo fetch, token validity,
-        # and response headers (who is generating errors?).
-        code=$(curl -s -o /dev/null -w '%{http_code}' \
-            "${candidate}/api/v1/repos/${REPO}" || true)
-        echo "Probe unauthenticated repos -> HTTP $code"
-        code=$(curl -s -o /dev/null -w '%{http_code}' \
-            -H "Authorization: token ${TOKEN}" \
-            "${candidate}/api/v1/user" || true)
-        echo "Probe authenticated whoami (/user) -> HTTP $code"
-        echo "--- response headers for repos probe ---"
-        curl -s -D - -o /dev/null \
-            -H "Authorization: token ${TOKEN}" \
-            "${candidate}/api/v1/repos/${REPO}" | sed 's/^/  /' || true
-        code=$(curl -s -o /dev/null -w '%{http_code}' \
-            -H "Authorization: token ${TOKEN}" \
-            "${candidate}/api/v1/repos/${REPO}" || true)
-        echo "Probe authenticated repos -> HTTP $code"
-        if [ "$code" = "200" ]; then
-            API_ROOT="${candidate}/api/v1"
-            break
-        fi
-    fi
+    [ "$code" = "200" ] && { API_ROOT="${candidate}/api/v1"; break; }
 done
 if [ -z "$API_ROOT" ]; then
     echo "::error::No working API root found (checked GITHUB_SERVER_URL and git.michaelpowers.net)"
@@ -106,7 +73,6 @@ if [ "$CODE" != "201" ] && [ "$CODE" != "200" ]; then
     head -c 2000 "$CREATE_FILE"
     echo
 fi
-rm -f "$PAYLOAD_FILE"
 
 if [ "$CODE" = "201" ] || [ "$CODE" = "200" ]; then
     RID=$(sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' "$CREATE_FILE" | head -1)
@@ -114,6 +80,7 @@ else
     RID=$(curl -s -H "$AUTH" "${API_ROOT}/repos/${REPO}/releases/tags/${TAG_NAME}" \
         | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' | head -1)
 fi
+rm -f "$PAYLOAD_FILE"
 
 if [ -z "$RID" ]; then
     echo "::error::Could not create or find release for ${TAG_NAME}"
