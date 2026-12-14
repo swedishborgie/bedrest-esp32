@@ -38,6 +38,7 @@ static struct {
     uint16_t char_vhandle;
     bedrest_status_cb_t on_status;
     void *user_ctx;
+    bedrest_link_cb_t on_link;
 } s_bed;
 
 /** Parse one notification payload and dispatch it. */
@@ -182,6 +183,9 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg) {
             s_bed.connected = true;
             s_bed.conn_handle = event->connect.conn_handle;
             ESP_LOGI(TAG, "Connected to bed %s", s_bed.label);
+            if (s_bed.on_link != NULL) {
+                s_bed.on_link(true, s_bed.user_ctx);
+            }
             int rc = ble_gattc_disc_svc_by_uuid(
                 event->connect.conn_handle, &BED_SERVICE_UUID.u, svc_disc_cb, NULL);
             if (rc != 0) {
@@ -198,6 +202,9 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg) {
         s_bed.char_vhandle = 0;
         ESP_LOGW(TAG, "Disconnected from bed %s (%d), rescanning",
                  s_bed.label, event->disconnect.reason);
+        if (s_bed.on_link != NULL) {
+            s_bed.on_link(false, s_bed.user_ctx);
+        }
         start_scan();
         return 0;
 
@@ -218,11 +225,13 @@ static void nimble_host_task(void *param) {
 }
 
 esp_err_t bedrest_ble_start(const uint8_t bed_mac[6], const char *label,
-                            bedrest_status_cb_t on_status, void *user_ctx) {
+                            bedrest_status_cb_t on_status, void *user_ctx,
+                            bedrest_link_cb_t on_link) {
     memcpy(s_bed.mac, bed_mac, 6);
     strncpy(s_bed.label, label ? label : "bed", sizeof(s_bed.label) - 1);
     s_bed.on_status = on_status;
     s_bed.user_ctx = user_ctx;
+    s_bed.on_link = on_link;
 
     int rc = nimble_port_init();
     if (rc != 0) {

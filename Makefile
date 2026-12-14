@@ -7,8 +7,9 @@ COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 ## test: Build and run host-side protocol unit tests (no ESP-IDF needed).
 test:
 	@echo "→ Running protocol unit tests..."
-	cc -Wall -Wextra -Werror -I components/bedrest_protocol/include \
+	cc -Wall -Wextra -Werror -I components/bedrest_protocol/include -I main \
 		test/test_bed_command.c components/bedrest_protocol/bed_command.c \
+		main/ha_discovery.c \
 		-o /tmp/test_bed_command
 	/tmp/test_bed_command
 

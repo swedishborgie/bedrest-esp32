@@ -27,9 +27,14 @@ typedef struct {
 /** Callback invoked from the NimBLE host task when a status frame arrives. */
 typedef void (*bedrest_status_cb_t)(const bedrest_status_t *status, void *user_ctx);
 
+/** Callback invoked from the NimBLE host task when the GATT link to the bed
+ *  goes up or down. Used to drive MQTT availability reporting. */
+typedef void (*bedrest_link_cb_t)(bool connected, void *user_ctx);
+
 /** Initialize the BLE stack and start scanning for the configured bed. */
 esp_err_t bedrest_ble_start(const uint8_t bed_mac[6], const char *label,
-                            bedrest_status_cb_t on_status, void *user_ctx);
+                            bedrest_status_cb_t on_status, void *user_ctx,
+                            bedrest_link_cb_t on_link);
 
 /** Send an already-encoded command packet to the bed (write without response). */
 esp_err_t bedrest_ble_send(const uint8_t *packet, size_t len);

@@ -13,4 +13,14 @@ menu "BedREST Configuration"
         string "Default MQTT broker URI (mqtt://host:port)"
         default ""
 
+    config BEDREST_MOTION_WATCHDOG_MS
+        int "Motion watchdog timeout (ms)"
+        range 1000 300000
+        default 60000
+        help
+            Safety net for hold-to-move commands: if a motion command
+            (headup/headdown/footup/footdown or the massage jogs) is not
+            stopped within this window, the firmware force-sends stopmotion /
+            stopmassagemotion. Protects against lost release messages.
+
 endmenu

@@ -6,6 +6,7 @@
  * - First boot (or after config erase) runs a captive-portal setup wizard
  *   over an open SoftAP; credentials are stored in NVS, not compiled in.
  */
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +26,7 @@
 #include "bedrest_protocol.h"
 #include "ble_bed.h"
 #include "config_store.h"
+#include "ha_discovery.h"
 #include "portal.h"
 
 static const char *TAG = "bedrest";
@@ -103,80 +105,496 @@ static bool wifi_start_sta(void) {
 
 /* ---- MQTT ---- */
 static esp_mqtt_client_handle_t s_mqtt;
-static void mqtt_publish_cmd_response(const char *cmd, bool success) {
+
+/* Motion-watchdog state: hold-to-move commands latch until stopped. If the
+ * release message is ever lost (HA restart, WiFi blip) the watchdog force-
+ * stops after CONFIG_BEDREST_MOTION_WATCHDOG_MS, and position-limit reached
+ * also auto-stops. */
+#define MOTION_POSITION_MASK 0x0F /* headup/headdown/footup/footdown bits */
+#define MOTION_MASSAGE_MASK  0xF0 /* massageheadup/.../massagefootdown bits */
+#define MOTION_MAX_COMMANDS  8
+static uint8_t s_motion_active;   /* bitmask of active motion commands */
+/** Per-command stop deadlines; index i corresponds to bit (1 << i). */
+static TickType_t s_motion_deadline[MOTION_MAX_COMMANDS];
+static bool s_motion_timer_running;
+/* Guards s_motion_active / s_motion_timer_running: written from the MQTT
+ * event task, read/cleared from the watchdog task and the NimBLE host task. */
+static portMUX_TYPE s_motion_lock = portMUX_INITIALIZER_UNLOCKED;
+
+/* Topic buffers sized for the longest label (31 chars) plus the longest
+ * suffix, so -Wformat-truncation is satisfied without runtime checks. */
+static char s_topic_base[40];    /* bedrest/<label> */
+static char s_topic_cmd[48];
+static char s_topic_resp[56];
+static char s_topic_avail[56];
+static char s_topic_status[48];
+static char s_topic_state_head_pos[64];
+static char s_topic_state_foot_pos[64];
+static char s_topic_state_head_massage[64];
+static char s_topic_state_foot_massage[64];
+
+static void mqtt_topics_init(void) {
+    snprintf(s_topic_base, sizeof(s_topic_base), "bedrest/%s", s_cfg.label);
+    snprintf(s_topic_cmd, sizeof(s_topic_cmd), "%s/cmd", s_topic_base);
+    snprintf(s_topic_resp, sizeof(s_topic_resp), "%s/cmd/response", s_topic_base);
+    snprintf(s_topic_avail, sizeof(s_topic_avail), "%s/availability", s_topic_base);
+    snprintf(s_topic_status, sizeof(s_topic_status), "%s/status", s_topic_base);
+    snprintf(s_topic_state_head_pos, sizeof(s_topic_state_head_pos),
+             "%s/state/head_pos", s_topic_base);
+    snprintf(s_topic_state_foot_pos, sizeof(s_topic_state_foot_pos),
+             "%s/state/foot_pos", s_topic_base);
+    snprintf(s_topic_state_head_massage, sizeof(s_topic_state_head_massage),
+             "%s/state/head_massage", s_topic_base);
+    snprintf(s_topic_state_foot_massage, sizeof(s_topic_state_foot_massage),
+             "%s/state/foot_massage", s_topic_base);
+}
+
+static void mqtt_publish_retained(const char *topic, const char *payload) {
     if (s_mqtt == NULL) {
         return;
     }
-    char resp[80];
-    int n = snprintf(resp, sizeof(resp),
-                     "{\"cmd\":\"%s\",\"success\":%s}", cmd, success ? "true" : "false");
-    char topic[64];
-    snprintf(topic, sizeof(topic), "bedrest/%s/cmd/response", s_cfg.label);
-    esp_mqtt_client_publish(s_mqtt, topic, resp, n, 0, 0);
+    esp_mqtt_client_publish(s_mqtt, topic, payload, 0, 0, 1);
 }
-static void handle_command(const char *cmd_name, const char *arg_hex) {
+
+/** Publish a command ack/error on cmd/response (retained per command name is
+ *  not possible with one topic; we publish non-retained and rely on HA's
+ *  event/log visibility plus state feedback for confirmation). */
+static void mqtt_publish_cmd_response(const char *cmd, bool ok, const char *error) {
+    if (s_mqtt == NULL) {
+        return;
+    }
+    char resp[128];
+    int n;
+    if (error != NULL) {
+        n = snprintf(resp, sizeof(resp),
+                     "{\"cmd\":\"%s\",\"ok\":false,\"error\":\"%s\"}", cmd, error);
+    } else {
+        n = snprintf(resp, sizeof(resp), "{\"cmd\":\"%s\",\"ok\":%s}",
+                     cmd, ok ? "true" : "false");
+    }
+    esp_mqtt_client_publish(s_mqtt, s_topic_resp, resp, n, 0, 0);
+}
+
+/** Publish availability online/offline (retained). */
+static void mqtt_publish_availability(bool online) {
+    mqtt_publish_retained(s_topic_avail, online ? "online" : "offline");
+}
+
+static void motion_stop_all(const char *reason);
+static void handle_motion_stop(const char *cmd_name);
+
+/** Send a fixed or parameterized bed command packet over BLE. */
+static esp_err_t bedrest_send_command(const char *cmd_name, bool has_value,
+                                      uint32_t value) {
     uint8_t packet[BEDREST_CMD_MAX_LEN];
     size_t len = 0;
-    if (arg_hex && arg_hex[0]) {
-        uint32_t value = (uint32_t)strtoul(arg_hex, NULL, 16);
+    if (has_value) {
         len = bedrest_encode_arg(cmd_name, value, packet, sizeof(packet));
     } else {
         len = bedrest_encode_fixed(cmd_name, packet, sizeof(packet));
     }
     if (len == 0) {
-        ESP_LOGW(TAG, "Unknown/invalid command: %s %s", cmd_name, arg_hex ? arg_hex : "");
-        mqtt_publish_cmd_response(cmd_name, false);
+        return ESP_ERR_INVALID_ARG;
+    }
+    return bedrest_ble_send(packet, len);
+}
+
+/** Force-stop all latched motion (watchdog or limit reached).
+ *  Called from the watchdog task and the NimBLE host task; the latch state
+ *  is swapped atomically so a concurrent re-latch can't be silently dropped
+ *  (worst case without the critical section: a redundant stop packet). */
+static void motion_stop_all(const char *reason) {
+    uint8_t active;
+    portENTER_CRITICAL(&s_motion_lock);
+    active = s_motion_active;
+    s_motion_active = 0;
+    s_motion_timer_running = false;
+    portEXIT_CRITICAL(&s_motion_lock);
+
+    if (active == 0) {
         return;
     }
-    esp_err_t err = bedrest_ble_send(packet, len);
-    ESP_LOGI(TAG, "Command %s (%u bytes) -> %s", cmd_name, (unsigned)len,
-             esp_err_to_name(err));
-    mqtt_publish_cmd_response(cmd_name, err == ESP_OK);
+    ESP_LOGW(TAG, "Motion watchdog: force-stopping (%s)", reason);
+    if (active & MOTION_MASSAGE_MASK) {
+        bedrest_send_command("stopmassagemotion", false, 0);
+    }
+    if (active & MOTION_POSITION_MASK) {
+        bedrest_send_command("stopmotion", false, 0);
+    }
+    mqtt_publish_cmd_response("watchdog", false, reason);
 }
+
+/** Watchdog task: force-stop motion if a hold was never released. */
+static void motion_watchdog_task(void *arg) {
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        if (!s_motion_timer_running || s_motion_active == 0) {
+            continue;
+        }
+        TickType_t now = xTaskGetTickCount();
+        bool expired = false;
+        portENTER_CRITICAL(&s_motion_lock);
+        for (int i = 0; i < MOTION_MAX_COMMANDS; i++) {
+            if ((s_motion_active & (1u << i)) && now >= s_motion_deadline[i]) {
+                expired = true;
+                break;
+            }
+        }
+        portEXIT_CRITICAL(&s_motion_lock);
+        if (expired) {
+            motion_stop_all("watchdog timeout");
+        }
+    }
+}
+
+static void mqtt_start_watchdog(void) {
+    xTaskCreate(motion_watchdog_task, "motion_wd", 3072, NULL, 4, NULL);
+}
+
+/** Bit index of a motion command in s_motion_active, or -1. */
+static int motion_bit(const char *cmd_name) {
+    static const struct { const char *name; uint8_t bit; } bits[] = {
+        {"headup", 0x01}, {"headdown", 0x02}, {"footup", 0x04}, {"footdown", 0x08},
+        {"massageheadup", 0x10}, {"massageheaddown", 0x20},
+        {"massagefootup", 0x40}, {"massagefootdown", 0x80},
+    };
+    for (size_t i = 0; i < sizeof(bits) / sizeof(bits[0]); i++) {
+        if (strcmp(cmd_name, bits[i].name) == 0) {
+            return bits[i].bit;
+        }
+    }
+    return -1;
+}
+
+/**
+ * Handle one command message. JSON schema:
+ *   {"cmd":"flat"}                          fixed command
+ *   {"cmd":"headposition","value":50}      decimal parameterized command
+ *   {"cmd":"headup","timeout_ms":3000}     momentary motion with auto-stop
+ */
+static void handle_command_json(const char *json) {
+    cJSON *root = cJSON_Parse(json);
+    if (root == NULL) {
+        mqtt_publish_cmd_response("?", false, "invalid json");
+        return;
+    }
+
+    const char *err = NULL;
+    cJSON *cmd = cJSON_GetObjectItemCaseSensitive(root, "cmd");
+    if (!cJSON_IsString(cmd) || cmd->valuestring[0] == '\0') {
+        err = "missing 'cmd'";
+    }
+
+    if (err == NULL) {
+        const char *cmd_name = cmd->valuestring;
+
+        /* Optional decimal parameter. */
+        bool has_value = false;
+        uint32_t value = 0;
+        cJSON *val = cJSON_GetObjectItemCaseSensitive(root, "value");
+        if (val != NULL) {
+            if (cJSON_IsNumber(val)) {
+                double d = val->valuedouble;
+                if (d < 0 || d > 0xFFFFFFFFu || d != (double)(uint32_t)d) {
+                    err = "value out of range";
+                } else {
+                    value = (uint32_t)d;
+                    has_value = true;
+                }
+            } else if (cJSON_IsString(val)) {
+                /* Accept numeric strings (HA templates sometimes emit these),
+                 * decimal only — hex is intentionally not supported. */
+                char *end = NULL;
+                unsigned long v = strtoul(val->valuestring, &end, 10);
+                if (end == val->valuestring || *end != '\0' || v > 0xFFFFFFFFu) {
+                    err = "value must be a decimal integer";
+                } else {
+                    value = (uint32_t)v;
+                    has_value = true;
+                }
+            } else {
+                err = "value must be a number";
+            }
+        }
+
+        /* Optional motion timeout for hold-to-move commands. */
+        unsigned timeout_ms = 0;
+        cJSON *to = cJSON_GetObjectItemCaseSensitive(root, "timeout_ms");
+        if (to != NULL && cJSON_IsNumber(to) && to->valuedouble >= 200 &&
+            to->valuedouble <= 120000) {
+            timeout_ms = (unsigned)to->valuedouble;
+        } else if (to != NULL) {
+            err = "timeout_ms out of range (200-120000)";
+        }
+
+        /* Stop commands only clear latches; they are always valid and never
+         * need a value. Handled here so the whole command surface lives in
+         * one place. */
+        if (err == NULL &&
+            (strcmp(cmd_name, "stopmotion") == 0 ||
+             strcmp(cmd_name, "stopmassagemotion") == 0 ||
+             strcmp(cmd_name, "stopmassage") == 0)) {
+            handle_motion_stop(cmd_name);
+            mqtt_publish_cmd_response(cmd_name, true, NULL);
+            cJSON_Delete(root);
+            return;
+        }
+
+        int bit = -1;
+        if (err == NULL) {
+            bit = motion_bit(cmd_name);
+
+            /* Reject commands that need a value if none was given, and vice
+             * versa, so typos fail loudly instead of silently no-oping. */
+            size_t argc = bedrest_arg_cmd_count();
+            bool wants_value = false;
+            for (size_t i = 0; i < argc; i++) {
+                if (strcmp(bedrest_arg_cmd_at(i)->name, cmd_name) == 0) {
+                    wants_value = true;
+                    break;
+                }
+            }
+            if (wants_value && !has_value) {
+                err = "command requires 'value'";
+            } else if (!wants_value && has_value) {
+                err = "command does not take 'value'";
+            }
+        }
+
+        if (err == NULL) {
+            esp_err_t send_err = bedrest_send_command(cmd_name, has_value, value);
+            if (send_err == ESP_ERR_INVALID_ARG) {
+                err = "unknown command or value out of range";
+            } else if (send_err != ESP_OK) {
+                err = esp_err_to_name(send_err); /* e.g. bed not connected */
+            }
+        }
+
+        if (err == NULL && bit >= 0) {
+            /* Latch motion: record it and arm the watchdog. A later
+             * stopmotion/stopmassagemotion clears the matching bits. */
+            int idx = 0;
+            for (int b = 0; b < MOTION_MAX_COMMANDS; b++) {
+                if (bit == (1u << b)) {
+                    idx = b;
+                    break;
+                }
+            }
+            unsigned eff_timeout = timeout_ms > 0
+                                       ? timeout_ms
+                                       : CONFIG_BEDREST_MOTION_WATCHDOG_MS;
+            portENTER_CRITICAL(&s_motion_lock);
+            s_motion_active |= bit;
+            s_motion_deadline[idx] = xTaskGetTickCount() + pdMS_TO_TICKS(eff_timeout);
+            s_motion_timer_running = true;
+            portEXIT_CRITICAL(&s_motion_lock);
+            ESP_LOGI(TAG, "Motion command %s latched (timeout %u ms)", cmd_name,
+                     eff_timeout);
+        }
+
+        if (err != NULL) {
+            ESP_LOGW(TAG, "Command rejected: %s (%s)",
+                     cJSON_IsString(cmd) ? cmd->valuestring : "?", err);
+            mqtt_publish_cmd_response(cJSON_IsString(cmd) ? cmd->valuestring : "?",
+                                      false, err);
+        } else {
+            mqtt_publish_cmd_response(cmd_name, true, NULL);
+        }
+    } else {
+        mqtt_publish_cmd_response("?", false, err);
+    }
+
+    cJSON_Delete(root);
+}
+
+/** Stop-motion commands clear the watchdog latch for their group.
+ *  Forward-declared above handle_command_json, which calls it. */
+static void handle_motion_stop(const char *cmd_name) {
+    portENTER_CRITICAL(&s_motion_lock);
+    if (strcmp(cmd_name, "stopmotion") == 0) {
+        s_motion_active &= (uint8_t)~MOTION_POSITION_MASK;
+    } else if (strcmp(cmd_name, "stopmassagemotion") == 0 ||
+               strcmp(cmd_name, "stopmassage") == 0) {
+        s_motion_active &= (uint8_t)~MOTION_MASSAGE_MASK;
+    }
+    if (s_motion_active == 0) {
+        s_motion_timer_running = false;
+    }
+    portEXIT_CRITICAL(&s_motion_lock);
+}
+
+/** Publish one retained state topic with a bare numeric payload. */
+static void publish_state(const char *topic, uint32_t value) {
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%" PRIu32, value);
+    mqtt_publish_retained(topic, buf);
+}
+
+/** BLE status callback: fan out to per-attribute state topics + JSON blob. */
 static void on_bed_status(const bedrest_status_t *st, void *ctx) {
     if (s_mqtt == NULL) {
         return;
     }
+
+    /* Individual retained topics for HA number entities. */
+    publish_state(s_topic_state_head_pos, st->head_pos);
+    publish_state(s_topic_state_foot_pos, st->foot_pos);
+    publish_state(s_topic_state_head_massage, st->head_massage);
+    publish_state(s_topic_state_foot_massage, st->foot_massage);
+
+    /* Combined JSON snapshot for debugging / non-HA consumers. */
     char buf[128];
-    int n = snprintf(buf, sizeof(buf),
-                     "{\"head_pos\":%u,\"foot_pos\":%u,"
-                     "\"head_massage\":%u,\"foot_massage\":%u}",
-                     st->head_pos, st->foot_pos, st->head_massage, st->foot_massage);
-    char topic[64];
-    snprintf(topic, sizeof(topic), "bedrest/%s/status", s_cfg.label);
-    esp_mqtt_client_publish(s_mqtt, topic, buf, n, 0, 0);
+    snprintf(buf, sizeof(buf),
+             "{\"head_pos\":%u,\"foot_pos\":%u,"
+             "\"head_massage\":%u,\"foot_massage\":%u}",
+             st->head_pos, st->foot_pos, st->head_massage, st->foot_massage);
+    mqtt_publish_retained(s_topic_status, buf);
+
+    /* Position-limit auto-stop: while a direction-specific motion command is
+     * latched, reaching the end of travel in that direction means the bed
+     * can't move further — stop instead of stalling the motor. */
+    if (s_motion_active & MOTION_POSITION_MASK) {
+        bool limit =
+            /* headup drives head_pos up; headdown drives it down */
+            (st->head_pos >= 100 && (s_motion_active & 0x01)) ||
+            (st->head_pos <= 0 && (s_motion_active & 0x02)) ||
+            /* footup drives foot_pos up; footdown drives it down */
+            (st->foot_pos >= 100 && (s_motion_active & 0x04)) ||
+            (st->foot_pos <= 0 && (s_motion_active & 0x08));
+        if (limit) {
+            ESP_LOGI(TAG, "Position limit reached during motion; stopping");
+            motion_stop_all("position limit reached");
+        }
+    }
 }
+
+/** BLE link callback: availability reflects bed connectivity. */
+static void on_bed_link(bool connected, void *ctx) {
+    mqtt_publish_availability(connected);
+}
+
+/** Publish retained Home Assistant discovery configs for every entity. */
+static void mqtt_publish_ha_discovery(void) {
+    char cfg[HA_DISCOVERY_MAX_LEN];
+    char topic[160];
+
+    /* All entities share one HA device per bed. */
+    char device_id[48];
+    char device_name[48];
+    snprintf(device_id, sizeof(device_id), "bedrest_%s", s_cfg.label);
+    snprintf(device_name, sizeof(device_name), "%s Bed", s_cfg.label);
+
+    ha_discovery_entity_t e = {0};
+    e.base_topic = s_topic_base;
+    e.device_id = device_id;
+    e.device_name = device_name;
+
+/* Macro params are prefixed to avoid colliding with the struct member
+ * names (e.component / e.object_id / e.name) in the macro body. */
+#define HA_PUBLISH(cmp_, obj_, nm_)                                   \
+    do {                                                                \
+        e.component = (cmp_);                                         \
+        e.object_id = (obj_);                                         \
+        e.name = (nm_);                                               \
+        size_t n = ha_discovery_config(cfg, sizeof(cfg), &e);         \
+        if (n == 0) {                                                 \
+            ESP_LOGE(TAG, "Discovery config failed: %s", obj_);       \
+        } else {                                                      \
+            snprintf(topic, sizeof(topic),                            \
+                     "homeassistant/%s/bedrest_%s_%s/config",         \
+                     cmp_, s_cfg.label, obj_);                       \
+            esp_mqtt_client_publish(s_mqtt, topic, cfg, n, 0, 1);     \
+        }                                                             \
+    } while (0)
+
+    /* Availability sensor: gates every other entity's usability. */
+    e.attr = NULL;
+    HA_PUBLISH("binary_sensor", "availability", "Bed Connectivity");
+
+    /* Number entities: positions and massage levels (sliders). */
+    e.attr = "head_pos";
+    e.min_val = 0;
+    e.max_val = 100;
+    HA_PUBLISH("number", "head_position", "Head Position");
+    e.attr = "foot_pos";
+    HA_PUBLISH("number", "foot_position", "Foot Position");
+    e.attr = "head_massage";
+    e.max_val = 10;
+    HA_PUBLISH("number", "head_massage", "Head Massage");
+    e.attr = "foot_massage";
+    HA_PUBLISH("number", "foot_massage", "Foot Massage");
+
+    /* One-shot buttons (names humanized for the dashboard). */
+    static const struct { const char *id; const char *name; } one_shots[] = {
+        {"flat", "Flat"}, {"zerog", "Zero-G"}, {"antisnore", "Anti Snore"},
+        {"stoptimer", "Stop Timer"}, {"lighttoggle", "Light Toggle"},
+        {"memsave1", "Save Preset 1"}, {"memsave2", "Save Preset 2"},
+        {"memsave3", "Save Preset 3"}, {"memsave4", "Save Preset 4"},
+        {"memrecall1", "Recall Preset 1"}, {"memrecall2", "Recall Preset 2"},
+        {"memrecall3", "Recall Preset 3"}, {"memrecall4", "Recall Preset 4"},
+    };
+    e.attr = NULL;
+    e.min_val = 0;
+    e.max_val = 0;
+    e.timeout_ms = 0;
+    for (size_t i = 0; i < sizeof(one_shots) / sizeof(one_shots[0]); i++) {
+        HA_PUBLISH("button", one_shots[i].id, one_shots[i].name);
+    }
+
+    /* Motion buttons: latched until the matching stop command. The watchdog
+     * guarantees they never run away if a release is lost. For press-and-hold
+     * dashboards, wire mousedown/mouseup to these plus stopmotion via a
+     * custom card (see README). */
+    static const struct { const char *id; const char *name; } motions[] = {
+        {"headup", "Head Up"}, {"headdown", "Head Down"},
+        {"footup", "Foot Up"}, {"footdown", "Foot Down"},
+        {"massageheadup", "Massage Head Up"},
+        {"massageheaddown", "Massage Head Down"},
+        {"massagefootup", "Massage Foot Up"},
+        {"massagefootdown", "Massage Foot Down"},
+    };
+    for (size_t i = 0; i < sizeof(motions) / sizeof(motions[0]); i++) {
+        HA_PUBLISH("button", motions[i].id, motions[i].name);
+    }
+    HA_PUBLISH("button", "stopmotion", "Stop Motion");
+    HA_PUBLISH("button", "stopmassagemotion", "Stop Massage Motion");
+    HA_PUBLISH("button", "stopmassage", "Stop Massage");
+
+    /* Full-body massage preset select: options are the wire values 0x41-0x44
+     * sent back as decimal. Fire-and-forget (bed reports no active preset). */
+    e.options_json = "[\"65\",\"66\",\"67\",\"68\"]";
+    HA_PUBLISH("select", "fullbodymassage", "Full Body Massage");
+
+#undef HA_PUBLISH
+    ESP_LOGI(TAG, "Published Home Assistant discovery configs");
+}
+
 static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
                                int32_t event_id, void *event_data) {
     esp_mqtt_event_handle_t ev = event_data;
     switch (event_id) {
-    case MQTT_EVENT_CONNECTED:
+    case MQTT_EVENT_CONNECTED: {
         ESP_LOGI(TAG, "MQTT connected");
         s_mqtt = ev->client;
-        {
-            char topic[64];
-            snprintf(topic, sizeof(topic), "bedrest/%s/cmd", s_cfg.label);
-            esp_mqtt_client_subscribe(s_mqtt, topic, 0);
-        }
+
+        esp_mqtt_client_subscribe(s_mqtt, s_topic_cmd, 0);
+
+        /* Announce ourselves and register with Home Assistant. Retained
+         * state topics survive broker restarts, so HA recovers entity state
+         * on its own; we only need to re-announce availability + discovery.
+         * Availability reflects the BLE link, not just the MQTT link: if the
+         * bed is unreachable we must not claim online. */
+        mqtt_publish_availability(bedrest_ble_connected());
+        mqtt_publish_ha_discovery();
         break;
+    }
     case MQTT_EVENT_DATA: {
-        /* Payload: {"cmd":"headup"} or {"cmd":"headposition","arg":"32"} */
-        char data[128];
+        char data[192];
         int copy = ev->data_len < (int)sizeof(data) - 1
                        ? ev->data_len : (int)sizeof(data) - 1;
         memcpy(data, ev->data, copy);
         data[copy] = '\0';
-        cJSON *root = cJSON_Parse(data);
-        if (root == NULL) {
-            break;
-        }
-        cJSON *cmd = cJSON_GetObjectItemCaseSensitive(root, "cmd");
-        cJSON *arg = cJSON_GetObjectItemCaseSensitive(root, "arg");
-        if (cJSON_IsString(cmd)) {
-            handle_command(cmd->valuestring,
-                           (arg && cJSON_IsString(arg)) ? arg->valuestring : NULL);
-        }
-        cJSON_Delete(root);
+        handle_command_json(data);
         break;
     }
     case MQTT_EVENT_DISCONNECTED:
@@ -187,6 +605,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
         break;
     }
 }
+
 static void mqtt_start(void) {
     esp_mqtt_client_config_t cfg = {0};
     cfg.broker.address.uri = s_cfg.mqtt_uri;
@@ -194,6 +613,18 @@ static void mqtt_start(void) {
         cfg.credentials.username = s_cfg.mqtt_user;
         cfg.credentials.authentication.password = s_cfg.mqtt_pass;
     }
+
+    /* Stable client id + last will so the broker (and Home Assistant's
+     * availability tracking) can tell when this device dies ungracefully. */
+    char client_id[48];
+    snprintf(client_id, sizeof(client_id), "bedrest-%s", s_cfg.label);
+    cfg.credentials.client_id = client_id;
+    cfg.session.last_will.topic = s_topic_avail;
+    cfg.session.last_will.msg = "offline";
+    cfg.session.last_will.msg_len = 7;
+    cfg.session.last_will.qos = 0;
+    cfg.session.last_will.retain = 1;
+
     s_mqtt = esp_mqtt_client_init(&cfg);
     esp_mqtt_client_register_event(s_mqtt, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
     esp_mqtt_client_start(s_mqtt);
@@ -223,7 +654,9 @@ void app_main(void) {
         return;
     }
 
+    mqtt_topics_init();
     mqtt_start();
+    mqtt_start_watchdog();
 
     uint8_t mac[6];
     if (!bedrest_config_mac_bytes(&s_cfg, mac)) {
@@ -231,7 +664,8 @@ void app_main(void) {
         return;
     }
 
-    ESP_ERROR_CHECK(bedrest_ble_start(mac, s_cfg.label, on_bed_status, NULL));
+    ESP_ERROR_CHECK(bedrest_ble_start(mac, s_cfg.label, on_bed_status, NULL,
+                                      on_bed_link));
 
     ESP_LOGI(TAG, "BedREST %s (%s) up for bed '%s'",
              BEDREST_FIRMWARE_VERSION, BEDREST_GIT_COMMIT, s_cfg.label);

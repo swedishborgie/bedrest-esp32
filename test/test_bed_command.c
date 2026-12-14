@@ -12,7 +12,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <inttypes.h>
+
 #include "bedrest_protocol.h"
+#include "ha_discovery.h"
 
 static int g_failures;
 
@@ -209,39 +212,132 @@ static void test_arg_edge_cases(void) {
     assert(bedrest_arg_cmd_at(bedrest_arg_cmd_count()) == NULL);
 }
 
-/* ---- MQTT command JSON dispatch (mirrors main.c handle_command) ---- */
+/* ---- MQTT command JSON dispatch (mirrors main.c handle_command_json) ---- */
 
 /**
- * The firmware parses {"cmd":"name","arg":"hex"} payloads and encodes them.
- * Verify the hex-string-to-value conversion used there behaves for all
- * documented argument formats, including the edge values.
+ * The firmware parses {"cmd":"name","value":N} payloads with decimal values
+ * and encodes them. Verify the encoder accepts every documented in-range
+ * value, including the edges.
  */
-static void test_mqtt_hex_arg_conversion(void) {
+static void test_mqtt_decimal_value_conversion(void) {
     uint8_t buf[BEDREST_CMD_MAX_LEN];
 
-    struct { const char *cmd; const char *arg_hex; uint32_t value; } cases[] = {
-        { "headposition", "0", 0x00 },
-        { "headposition", "64", 0x64 },      /* decimal-looking hex: 100 */
-        { "headposition", "32", 0x32 },      /* 50 */
-        { "footmassage", "a", 0x0a },        /* single hex digit, max level */
-        { "lightbrightness", "7c", 0x7c },
-        { "lighttimer", "ffff", 0xFFFF },
-        { "fullbodymassage", "44", 0x44 },
+    struct { const char *cmd; uint32_t value; } cases[] = {
+        { "headposition", 0 },
+        { "headposition", 100 },
+        { "headposition", 50 },
+        { "footmassage", 10 },
+        { "lightbrightness", 124 },
+        { "lighttimer", 65535 },
+        { "fullbodymassage", 65 },
+        { "fullbodymassage", 68 },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        uint32_t v = (uint32_t)strtoul(cases[i].arg_hex, NULL, 16);
         char what[80];
-        snprintf(what, sizeof(what), "hex:%s=%s", cases[i].cmd, cases[i].arg_hex);
-        expect_true(what, v == cases[i].value);
-        size_t n = bedrest_encode_arg(cases[i].cmd, v, buf, sizeof(buf));
+        snprintf(what, sizeof(what), "dec:%s=%" PRIu32, cases[i].cmd, cases[i].value);
+        size_t n = bedrest_encode_arg(cases[i].cmd, cases[i].value, buf, sizeof(buf));
         expect_true(what, n > 0);
     }
 
-    /* Out-of-range hex strings must be rejected by the encoder. */
-    assert(bedrest_encode_arg("headposition",
-                              (uint32_t)strtoul("65", NULL, 16), buf, sizeof(buf)) == 0);
-    assert(bedrest_encode_arg("headmassage",
-                              (uint32_t)strtoul("b", NULL, 16), buf, sizeof(buf)) == 0);
+    /* Out-of-range values must be rejected by the encoder. */
+    assert(bedrest_encode_arg("headposition", 101, buf, sizeof(buf)) == 0);
+    assert(bedrest_encode_arg("footmassage", 11, buf, sizeof(buf)) == 0);
+    assert(bedrest_encode_arg("fullbodymassage", 64, buf, sizeof(buf)) == 0);
+}
+
+
+/* ---- Home Assistant discovery config generation ---- */
+
+static void test_ha_discovery_number(void) {
+    char out[HA_DISCOVERY_MAX_LEN];
+    ha_discovery_entity_t e = {
+        .base_topic = "bedrest/alice",
+        .component = "number",
+        .object_id = "head_position",
+        .name = "Head Position",
+        .attr = "head_pos",
+        .min_val = 0,
+        .max_val = 100,
+        .device_id = "bedrest_alice",
+        .device_name = "alice Bed",
+    };
+    size_t n = ha_discovery_config(out, sizeof(out), &e);
+    expect_true("number: produced output", n > 0);
+    expect_true("number: base topic", strstr(out, "\"~\":\"bedrest/alice\"") != NULL);
+    expect_true("number: command topic", strstr(out, "\"cmd_t\":\"~/cmd\"") != NULL);
+    expect_true("number: state topic", strstr(out, "\"stat_t\":\"~/state/head_pos\"") != NULL);
+    expect_true("number: range", strstr(out, "\"min\":0,\"max\":100") != NULL);
+    expect_true("number: device id", strstr(out, "\"ids\":[\"bedrest_alice\"]") != NULL);
+    expect_true("number: unique id", strstr(out, "\"uniq_id\":\"bedrest_alice_head_position\"") != NULL);
+
+    /* Missing attr must fail. */
+    e.attr = NULL;
+    expect_true("number: no attr rejected", ha_discovery_config(out, sizeof(out), &e) == 0);
+}
+
+static void test_ha_discovery_button(void) {
+    char out[HA_DISCOVERY_MAX_LEN];
+    ha_discovery_entity_t e = {
+        .base_topic = "bedrest/alice",
+        .component = "button",
+        .object_id = "flat",
+        .name = "Flat",
+        .device_id = "bedrest_alice",
+        .device_name = "alice Bed",
+    };
+    size_t n = ha_discovery_config(out, sizeof(out), &e);
+    expect_true("button: produced output", n > 0);
+    /* The payload is JSON-escaped inside the config: pl_cmd holds the string
+     * {"cmd":"flat"} with its quotes escaped. */
+    expect_true("button: payload",
+                strstr(out, "\\\"cmd\\\":\\\"flat\\\"") != NULL);
+
+    /* With timeout the payload carries timeout_ms. */
+    e.timeout_ms = 3000;
+    n = ha_discovery_config(out, sizeof(out), &e);
+    expect_true("button+timeout: produced output", n > 0);
+    expect_true("button+timeout: payload",
+                strstr(out, "timeout_ms\\\":3000") != NULL);
+}
+
+static void test_ha_discovery_select_and_availability(void) {
+    char out[HA_DISCOVERY_MAX_LEN];
+    ha_discovery_entity_t e = {
+        .base_topic = "bedrest/alice",
+        .component = "select",
+        .object_id = "fullbodymassage",
+        .name = "Full Body Massage",
+        .options_json = "[\"65\",\"66\"]",
+        .device_id = "bedrest_alice",
+        .device_name = "alice Bed",
+    };
+    size_t n = ha_discovery_config(out, sizeof(out), &e);
+    expect_true("select: produced output", n > 0);
+    expect_true("select: options", strstr(out, "\"options\":[\"65\",\"66\"]") != NULL);
+    /* pl_tpl is {"cmd":"fullbodymassage","value":{{ value }}} escaped. */
+    expect_true("select: pl_tpl",
+                strstr(out, "\\\"value\\\":{{ value }}") != NULL);
+
+    /* Bad options must fail. */
+    e.options_json = "65";
+    expect_true("select: bad options rejected",
+                ha_discovery_config(out, sizeof(out), &e) == 0);
+
+    /* Availability binary_sensor. */
+    e.component = "binary_sensor";
+    e.object_id = "availability";
+    e.name = "Bed Connectivity";
+    e.options_json = NULL;
+    n = ha_discovery_config(out, sizeof(out), &e);
+    expect_true("avail: produced output", n > 0);
+    expect_true("avail: state topic", strstr(out, "\"stat_t\":\"~/availability\"") != NULL);
+    expect_true("avail: payloads",
+                strstr(out, "\"pl_on\":\"online\",\"pl_off\":\"offline\"") != NULL);
+
+    /* Unsupported component must fail. */
+    e.component = "light";
+    expect_true("unknown component rejected",
+                ha_discovery_config(out, sizeof(out), &e) == 0);
 }
 
 int main(void) {
@@ -251,7 +347,10 @@ int main(void) {
     test_arg_commands();
     test_arg_checksum_property();
     test_arg_edge_cases();
-    test_mqtt_hex_arg_conversion();
+    test_mqtt_decimal_value_conversion();
+    test_ha_discovery_number();
+    test_ha_discovery_button();
+    test_ha_discovery_select_and_availability();
     if (g_failures) {
         printf("%d test failure(s).\n", g_failures);
         return 1;

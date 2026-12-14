@@ -60,8 +60,9 @@ access point:
 4. Tap **Save & reboot**. The setup AP is torn down and the device connects
    to your network, then to the MQTT broker and the bed over BLE.
 
-That's it — status now flows to `bedrest/<label>/status` and commands are
-accepted on `bedrest/<label>/cmd`.
+That's it — the device connects to MQTT, publishes its state, and registers
+itself with Home Assistant automatically (see **Home Assistant Integration**
+below).
 
 ### Troubleshooting
 
@@ -79,19 +80,47 @@ accepted on `bedrest/<label>/cmd`.
 
 - **BLE**: Connects to one bed via NimBLE (ESP-IDF), subscribes for status
   notifications, sends commands via write-without-response.
-- **MQTT**: Publishes bed status to `bedrest/<label>/status` and accepts
-  commands on `bedrest/<label>/cmd`. Responds on
-  `bedrest/<label>/cmd/response`.
+- **MQTT**: Publishes retained per-attribute state, a combined status JSON,
+  availability (with last will), and Home Assistant discovery configs; accepts
+  commands on `bedrest/<label>/cmd` and reports results on
+  `bedrest/<label>/cmd/response`. Motion commands latch with a watchdog and
+  position-limit auto-stop for safety.
 - **WiFi**: STA mode. Credentials are configured at runtime via a captive
   portal (see above) and stored in NVS — nothing sensitive is compiled in.
 
 ## MQTT Topics
 
-| Topic                          | Direction   | Payload                                        |
-|--------------------------------|-------------|------------------------------------------------|
-| `bedrest/<label>/status`       | ESP32 → broker | `{"head_pos":50,"foot_pos":80,"head_massage":0,"foot_massage":0}` |
-| `bedrest/<label>/cmd`          | broker → ESP32 | `{"cmd":"headup"}` or `{"cmd":"headposition","arg":"32"}` |
-| `bedrest/<label>/cmd/response` | ESP32 → broker | `{"cmd":"headup","success":true}` |
+All topics are rooted at `bedrest/<label>/` where `<label>` is the bed label
+from the setup wizard. Everything published by the device is **retained**, so
+Home Assistant (or any other subscriber) recovers full state after a restart
+without waiting for the bed to move.
+
+| Topic | Direction | Payload |
+|-------|-----------|---------|
+| `bedrest/<label>/cmd` | broker → ESP32 | `{"cmd":"flat"}` · `{"cmd":"headposition","value":50}` · `{"cmd":"headup","timeout_ms":3000}` |
+| `bedrest/<label>/cmd/response` | ESP32 → broker | `{"cmd":"flat","ok":true}` or `{"cmd":"headup","ok":false,"error":"..."}` |
+| `bedrest/<label>/state/head_pos` | ESP32 → broker | bare number 0–100 (retained) |
+| `bedrest/<label>/state/foot_pos` | ESP32 → broker | bare number 0–100 (retained) |
+| `bedrest/<label>/state/head_massage` | ESP32 → broker | bare number 0–10 (retained) |
+| `bedrest/<label>/state/foot_massage` | ESP32 → broker | bare number 0–10 (retained) |
+| `bedrest/<label>/status` | ESP32 → broker | combined JSON snapshot, e.g. `{"head_pos":50,"foot_pos":80,"head_massage":0,"foot_massage":0}` (retained) |
+| `bedrest/<label>/availability` | ESP32 → broker | `online` / `offline` (retained; also set as the MQTT last will) |
+
+### Command semantics
+
+- **Values are decimal integers** (`"value":50` means position 50). Hex is
+  intentionally not accepted — it was a footgun in the original bedrest API.
+- Commands that need a value reject messages without one, and fixed commands
+  reject messages with one, so typos fail loudly on `cmd/response`.
+- **Motion commands latch**: `headup`, `headdown`, `footup`, `footdown`,
+  `massageheadup/down`, `massagefootup/down` start moving and stay moving
+  until the matching stop (`stopmotion`, `stopmassagemotion`, `stopmassage`).
+  This mirrors press-and-hold semantics for dashboards.
+- **Safety nets** (both active):
+  - a per-command watchdog force-stops motion after `timeout_ms` if given, or
+    after `CONFIG_BEDREST_MOTION_WATCHDOG_MS` (default 60 s) otherwise — so a
+    lost release message can never leave the bed moving;
+  - reaching the end of travel in the commanded direction auto-stops.
 
 ## Commands
 
@@ -102,9 +131,9 @@ All commands from the original bedrest are supported:
 `stopmotion`, `stoptimer`, `lighttoggle`, `zerog`, `stopmassage`,
 `stopmassagemotion`.
 
-**Parameterized** (hex argument): `headposition` (0–64), `footposition`
-(0–64), `headmassage` (0–A), `footmassage` (0–A), `lightbrightness` (0–7C),
-`lighttimer` (0–FFFF), `fullbodymassage` (41–44).
+**Parameterized** (decimal `value`): `headposition` (0–100), `footposition`
+(0–100), `headmassage` (0–10), `footmassage` (0–10), `lightbrightness`
+(0–124), `lighttimer` (0–65535), `fullbodymassage` (65–68).
 
 ## Development
 
@@ -130,10 +159,12 @@ podman run --rm -v $PWD:/workspace -w /workspace \
 ### Testing
 
 `make test` builds and runs the host-side unit tests for the protocol encoder
-(`components/bedrest_protocol`) without any ESP-IDF tooling: command tables
-are verified byte-for-byte against the original bedrest.js, argument
-injection/checksums are property-tested across all in-range values, and the
-MQTT hex-argument conversion is covered.
+(`components/bedrest_protocol`) and the Home Assistant discovery generator
+(`main/ha_discovery.c`) without any ESP-IDF tooling: command tables are
+verified byte-for-byte against the original bedrest.js, argument
+injection/checksums are property-tested across all in-range values, decimal
+MQTT value conversion is covered, and every discovery entity type (number,
+button, select, binary_sensor) is checked for valid JSON structure.
 
 ### CI
 
@@ -153,19 +184,40 @@ test/               Host-side unit tests for the protocol encoder
 
 ## Home Assistant Integration
 
-Use MQTT sensors/switches, e.g.:
+The device publishes **MQTT discovery** configs on connect, so no YAML is
+needed: add your broker under Settings → Devices & Services → MQTT (if not
+already), and the bed appears automatically as a device ("`<label>` Bed") with:
 
-```yaml
-mqtt:
-  sensor:
-    - name: "Alice Bed Head"
-      state_topic: "bedrest/alice/status"
-      value_template: "{{ value_json.head_pos }}"
-  switch:
-    - name: "Alice Flat"
-      command_topic: "bedrest/alice/cmd"
-      payload_on: '{"cmd":"flat"}'
-```
+- **Number** entities: Head/Foot Position (0–100 sliders), Head/Foot Massage
+  (0–10) — these are your dashboard sliders;
+- **Buttons**: Flat, Zero-G, Anti Snore, Stop Timer, Light Toggle, memory
+  presets (save/recall 1–4), and the motion jog buttons;
+- **Select**: Full Body Massage preset;
+- **Binary sensor**: Bed Connectivity (driven by the availability topic).
+
+Discovery configs are retained on `homeassistant/<component>/bedrest_<label>_<entity>/config`
+and re-published on every connect, so they survive HA reinstalls. If you rename
+entities in the HA UI, those overrides persist; wiping and re-adding the MQTT
+integration restores the firmware defaults.
+
+### Press-and-hold motion (optional)
+
+Native Lovelace buttons fire on tap only. The motion commands latch until
+stopped, so a true press-and-hold needs a small custom card: wire
+`mousedown`/`touchstart` to e.g. `button.press` on *Head Up* and
+`mouseup`/`touchend` to *Stop Motion*. Any Lovelace JS snippet or
+browser_mod card can do this; the firmware side is already complete (and the
+watchdog guarantees motion stops even if the release never arrives).
+
+Alternatively, send `{"cmd":"headup","timeout_ms":3000}` from an automation or
+script for "move for 3 seconds" behavior with native entities.
+
+### Manual MQTT (no discovery)
+
+If you prefer YAML, the raw topics are documented under **MQTT Topics** above;
+e.g. a slider is just an `mqtt.number` with `state_topic:
+bedrest/<label>/state/head_pos` and a command template
+`{"cmd":"headposition","value":{{ value_json.value }}}`.
 
 ## License
 
