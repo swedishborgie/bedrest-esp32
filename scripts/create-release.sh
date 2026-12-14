@@ -1,8 +1,8 @@
 #!/bin/sh
 # Create a Gitea release for the current tag and attach firmware binaries.
-# Auth: GITEA_TOKEN / GITHUB_TOKEN (the per-task token Gitea injects; the
-# build-firmware job declares `permissions: contents: write` so it can write
-# releases).
+# Auth: RELEASE_TOKEN repo secret (PAT with write:repository scope). The
+# auto-injected task token cannot be used here: Gitea reserves secret names
+# starting with GITEA_/GITHUB_, and the per-task token lacks release-write.
 set -e
 
 TAG_NAME="${GITHUB_REF#refs/tags/}"
@@ -13,10 +13,11 @@ SHA="${GITHUB_SHA}"
 # so hardcode it (one repo per workflow).
 REPO="swedishborgie/bedrest-esp32"
 
-TOKEN="***"
-[ -z "$TOKEN" ] && TOKEN="***"
+TOKEN="${RELEASE_TOKEN}"
+[ -z "$TOKEN" ] && TOKEN="${RELEASE_TOKEN}"
+[ -z "$TOKEN" ] && TOKEN="${GITHUB_TOKEN}"
 if [ -z "$TOKEN" ]; then
-    echo "::error::No API token available (GITEA_TOKEN/GITHUB_TOKEN unset)."
+    echo "::error::No API token available (RELEASE_TOKEN/GITEA_TOKEN/GITHUB_TOKEN unset)."
     exit 1
 fi
 echo "Token length: ${#TOKEN} chars"
