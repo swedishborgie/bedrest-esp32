@@ -63,19 +63,20 @@ static const char HTML_PAGE[] =
 "<label>WiFi network"
 "<select id='ssid' size='5'></select></label>"
 "<p class='hint'>If your network isn't listed, type it below:</p>"
-"<input name='ssid_manual' id='ssid_manual' placeholder='SSID (overrides list)'>"
-"<label>WiFi password<input name='pass' type='password'></label>"
-"<label>MQTT broker URI<input name='mqtt_uri' placeholder='mqtt://host:1883'></label>"
-"<label>MQTT username<input name='mqtt_user'></label>"
-"<label>MQTT password<input name='mqtt_pass' type='password'></label>"
-"<label>Bed MAC address<input name='bed_mac' placeholder='AA:BB:CC:DD:EE:FF'>"
+"<input name='ssid_manual' id='ssid_manual' maxlength='31' placeholder='SSID (overrides list)'>"
+"<label>WiFi password<input name='pass' type='password' maxlength='63'></label>"
+"<label>MQTT broker URI<input name='mqtt_uri' maxlength='127' placeholder='mqtt://host:1883'></label>"
+"<label>MQTT username<input name='mqtt_user' maxlength='63'></label>"
+"<label>MQTT password<input name='mqtt_pass' type='password' maxlength='63'></label>"
+"<label>Bed MAC address<input name='bed_mac' maxlength='17' placeholder='AA:BB:CC:DD:EE:FF'>"
 "<p class='hint'>Printed on the bed controller / see bedrest docs.</p></label>"
-"<label>Bed label<input name='label' value='bed1'></label>"
-"<p class='hint'>OTA (optional): base URL of your Gitea releases API, e.g. "
-"https://git.example/api/v1/repos/OWNER/REPO/releases — leave blank to "
-"disable firmware updates.</p>"
-"<label>Firmware update base URL<input name='ota_url_base' placeholder='https://git.example/api/v1/repos/OWNER/REPO/releases'></label>"
-"<label>Firmware update token (optional)<input name='ota_token' type='password' placeholder='read-only PAT for private repos'></label>"
+"<label>Bed label<input name='label' value='bed1' maxlength='31'></label>"
+"<p class='hint'>OTA (optional): base URL of your Gitea repo API root, e.g. "
+"https://git.example/api/v1/repos/OWNER/REPO — the device appends "
+"/releases/latest and /releases/download/&lt;tag&gt;/bedrest-esp32.bin itself. "
+"Leave blank to disable firmware updates.</p>"
+"<label>Firmware update base URL<input name='ota_url_base' maxlength='159' placeholder='https://git.example/api/v1/repos/OWNER/REPO'></label>"
+"<label>Firmware update token (optional)<input name='ota_token' type='password' maxlength='63' placeholder='read-only PAT for private repos'></label>"
 "<button type='submit'>Save &amp; reboot</button>"
 "</form>"
 "<div id='msg'></div>"
@@ -257,6 +258,19 @@ static esp_err_t handle_save(httpd_req_t *req) {
     }
 
     uint8_t mac[6];
+    /* Reject over-long WiFi credentials with a specific message: accepting
+     * them would save config that bedrest_config_load rejects at boot,
+     * bouncing the device back to the portal in a loop. Limits are the ones
+     * wifi_sta_config_t can actually represent (see config_store.h). */
+    if (strlen(cfg.ssid) > BEDREST_SSID_MAX_LEN ||
+        strlen(cfg.pass) > BEDREST_PASS_MAX_LEN) {
+        char msg[96];
+        snprintf(msg, sizeof(msg),
+                 "{\"ok\":false,\"error\":\"wifi ssid max %d chars, "
+                 "password max %d\"}",
+                 BEDREST_SSID_MAX_LEN, BEDREST_PASS_MAX_LEN);
+        return send_response(req, "application/json", msg, -1);
+    }
     if (cfg.ssid[0] == '\0' || cfg.mqtt_uri[0] == '\0' ||
         !bedrest_config_mac_bytes(&cfg, mac) ||
         !bedrest_config_label_valid(cfg.label)) {
@@ -490,7 +504,9 @@ esp_err_t bedrest_portal_start(void) {
 
     uint8_t mac[6];
     esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP);
-    char ap_ssid[32];
+    /* "bedrest-setup-" + 4 hex digits; sized from the literal so the
+     * strlcpy into wc.ap.ssid (32 bytes) can never truncate. */
+    char ap_ssid[sizeof("bedrest-setup-") + 4 + 1];
     snprintf(ap_ssid, sizeof(ap_ssid), "bedrest-setup-%02X%02X", mac[4], mac[5]);
 
     wifi_config_t wc = {0};

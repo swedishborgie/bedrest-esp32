@@ -3,6 +3,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "config_store.h"
+
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -31,7 +33,9 @@ static const ble_uuid128_t BED_CHAR_UUID =
 /* State kept across callbacks. */
 static struct {
     uint8_t mac[6];
-    char label[32];
+    /* Sized from the validated config limit (bedrest_config_label_valid), so
+     * the strlcpy in bedrest_ble_start() can never truncate a real label. */
+    char label[BEDREST_LABEL_MAX_LEN + 1];
     bool connected;
     uint16_t conn_handle;
     /** Attribute handle of the characteristic value we write to / subscribe on. */

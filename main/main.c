@@ -128,21 +128,27 @@ static portMUX_TYPE s_motion_lock = portMUX_INITIALIZER_UNLOCKED;
  * rejected rather than reassembled (see MQTT_EVENT_DATA below). */
 #define CMD_MAX_LEN 192
 
-/* Topic buffers sized for the longest label (31 chars) plus the longest
- * suffix, so -Wformat-truncation is satisfied without runtime checks. */
-static char s_topic_base[40];    /* bedrest/<label> */
-static char s_topic_cmd[48];
-static char s_topic_resp[56];
-static char s_topic_avail[56];
-static char s_topic_status[48];
-static char s_topic_state_head_pos[64];
-static char s_topic_state_foot_pos[64];
-static char s_topic_state_head_massage[64];
-static char s_topic_state_foot_massage[64];
+/* Topic buffer sizing: every topic is built from the validated label
+ * (<= BEDREST_LABEL_MAX_LEN chars) plus a fixed prefix/suffix, so each buffer
+ * is sized as label + literal overhead + slack. The fmt_or_fail checks at
+ * build time still guard against future length changes. */
+#define TOPIC_LABEL_LEN (BEDREST_LABEL_MAX_LEN + 1)
+#define TOPIC_BASE_LEN  (sizeof("bedrest/") - 1 + TOPIC_LABEL_LEN)
+#define TOPIC_STATE_LEN (TOPIC_BASE_LEN + sizeof("/state/") - 1 + 16)
+
+static char s_topic_base[TOPIC_BASE_LEN]; /* bedrest/<label> */
+static char s_topic_cmd[TOPIC_BASE_LEN + sizeof("/cmd")];
+static char s_topic_resp[TOPIC_BASE_LEN + sizeof("/cmd/response")];
+static char s_topic_avail[TOPIC_BASE_LEN + sizeof("/availability")];
+static char s_topic_status[TOPIC_BASE_LEN + sizeof("/status")];
+static char s_topic_state_head_pos[TOPIC_STATE_LEN];
+static char s_topic_state_foot_pos[TOPIC_STATE_LEN];
+static char s_topic_state_head_massage[TOPIC_STATE_LEN];
+static char s_topic_state_foot_massage[TOPIC_STATE_LEN];
 /* OTA state topics (HA-facing): current/latest version + install progress. */
-static char s_topic_state_firmware_ver[64];
-static char s_topic_state_latest_ver[64];
-static char s_topic_state_ota_progress[64];
+static char s_topic_state_firmware_ver[TOPIC_STATE_LEN];
+static char s_topic_state_latest_ver[TOPIC_STATE_LEN];
+static char s_topic_state_ota_progress[TOPIC_STATE_LEN];
 
 /** Format into buf, failing loudly on truncation. Topic buffers are sized
  *  for the max label (31 chars) + longest suffix; this check exists so a
@@ -249,7 +255,9 @@ static void mqtt_publish_ota_state(void) {
     if (s_mqtt == NULL) {
         return;
     }
-    char buf[24];
+    /* Version strings are capped at BEDREST_VERSION_STR_MAX_LEN-1 by the OTA
+     * component; 48 bytes of headroom keeps this truncation-proof. */
+    char buf[BEDREST_VERSION_STR_MAX_LEN + 16];
     snprintf(buf, sizeof(buf), "%s", bedrest_ota_current_version());
     mqtt_publish_retained(s_topic_state_firmware_ver, buf);
 
@@ -306,7 +314,7 @@ static void handle_ota_command(const char *cmd_name) {
         return;
     }
     if (strcmp(cmd_name, "check_update") == 0) {
-        char latest[48] = {0};
+        char latest[BEDREST_VERSION_STR_MAX_LEN] = {0};
         bedrest_ota_check_result_t r = bedrest_ota_check(latest, sizeof(latest));
         mqtt_publish_retained(s_topic_state_latest_ver,
                               r == BEDREST_OTA_UPDATE_ERROR ? "error" : latest);
@@ -606,8 +614,10 @@ static void on_bed_status(const bedrest_status_t *st, void *ctx) {
     publish_state(s_topic_state_head_massage, st->head_massage);
     publish_state(s_topic_state_foot_massage, st->foot_massage);
 
-    /* Combined JSON snapshot for debugging / non-HA consumers. */
-    char buf[128];
+    /* Combined JSON snapshot for debugging / non-HA consumers. Sized from
+     * the format's fixed text plus 4 x UINT32_MAX digits (worst case). */
+    char buf[sizeof("{\"head_pos\":,\"foot_pos\":,\"head_massage\":,"
+                 "\"foot_massage\":}") + 4 * 10];
     snprintf(buf, sizeof(buf),
              "{\"head_pos\":%u,\"foot_pos\":%u,"
              "\"head_massage\":%u,\"foot_massage\":%u}",
@@ -643,13 +653,18 @@ static void mqtt_publish_ha_discovery(void) {
         return; /* called from the event task; be defensive */
     }
     char cfg[HA_DISCOVERY_MAX_LEN];
-    char topic[160];
+    /* homeassistant/<component>/bedrest_<label>_<object_id>/config; the
+     * longest component/object ids are literals below, so size from the
+     * label limit plus their combined worst-case length. */
+    char topic[sizeof("homeassistant//bedrest__/_/config") +
+               sizeof("binary_sensor") + sizeof("stopmassagemotion") - 2 +
+               TOPIC_LABEL_LEN];
 
     /* All entities share one HA device per bed. Label is validated to
-     * [A-Za-z0-9_-]{1,31} at config load, so these cannot truncate; the
-     * fmt_or_fail check guards against future length changes. */
-    char device_id[48];
-    char device_name[48];
+     * [A-Za-z0-9_-] with BEDREST_LABEL_MAX_LEN at config load, so these
+     * cannot truncate; the fmt_or_fail check guards against future changes. */
+    char device_id[sizeof("bedrest_") + TOPIC_LABEL_LEN];
+    char device_name[TOPIC_LABEL_LEN + sizeof(" Bed")];
     if (!fmt_or_fail(device_id, sizeof(device_id), "bedrest_%s", s_cfg.label) ||
         !fmt_or_fail(device_name, sizeof(device_name), "%s Bed", s_cfg.label)) {
         return;
@@ -822,7 +837,7 @@ static void mqtt_start(void) {
     /* Stable client id + last will so the broker (and Home Assistant's
      * availability tracking) can tell when this device dies ungracefully.
      * esp_mqtt_client_init copies the client id, so a stack buffer is fine. */
-    static char s_client_id[48];
+    static char s_client_id[sizeof("bedrest-") + TOPIC_LABEL_LEN];
     if (!fmt_or_fail(s_client_id, sizeof(s_client_id), "bedrest-%s",
                      s_cfg.label)) {
         return; /* label unexpectedly too long; refuse to start MQTT */
@@ -854,8 +869,9 @@ void app_main(void) {
     }
 
     /* Log the broker host only: mqtt_uri may carry embedded credentials
-     * (mqtt://user:***@host) and must not end up in serial logs. */
-    char uri_host[64];
+     * (mqtt://user:***@host) and must not end up in serial logs. Sized to
+     * the configured URI limit so strlcpy below can never truncate. */
+    char uri_host[BEDREST_MQTT_URI_MAX_LEN + 1];
     strlcpy(uri_host, s_cfg.mqtt_uri, sizeof(uri_host));
     char *scheme = strstr(uri_host, "://");
     if (scheme != NULL) {
@@ -870,7 +886,7 @@ void app_main(void) {
      * update checks. The token never reaches the logs. */
     bedrest_ota_init(s_cfg.ota_url_base, s_cfg.ota_token);
     if (bedrest_ota_enabled()) {
-        char ota_host[64];
+        char ota_host[BEDREST_OTA_URL_BASE_MAX_LEN + 1];
         strlcpy(ota_host, s_cfg.ota_url_base, sizeof(ota_host));
         char *osheme = strstr(ota_host, "://");
         if (osheme != NULL) {

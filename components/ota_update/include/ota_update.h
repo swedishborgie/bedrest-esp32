@@ -20,6 +20,12 @@
 extern "C" {
 #endif
 
+/* Longest version/tag string the OTA layer handles, including NUL. Matches
+ * esp_app_desc_t.version in the firmware image header (32 bytes), so any
+ * stamped version always fits; callers sizing buffers for versions or release
+ * tags should use this instead of a magic number. */
+#define BEDREST_VERSION_STR_MAX_LEN 32
+
 /** Outcome of a check_for_update call. */
 typedef enum {
     BEDREST_OTA_UPDATE_NONE = 0,   /* already up to date */

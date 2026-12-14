@@ -77,6 +77,16 @@ validate:
     if (cfg->ssid[0] == '\0') {
         return false;
     }
+    /* Values beyond BEDREST_SSID_MAX_LEN / BEDREST_PASS_MAX_LEN would be
+     * silently truncated by strlcpy when we hand them to esp_wifi_set_config
+     * (wrong AP or confusing failure). Fail closed and send the user back to
+     * the portal instead. */
+    if (strlen(cfg->ssid) > BEDREST_SSID_MAX_LEN ||
+        strlen(cfg->pass) > BEDREST_PASS_MAX_LEN) {
+        ESP_LOGW(TAG, "Stored WiFi credentials exceed driver limits; "
+                 "re-provisioning required");
+        return false;
+    }
     if (cfg->mqtt_uri[0] == '\0') {
         return false;
     }
@@ -128,7 +138,7 @@ bool bedrest_config_label_valid(const char *s) {
         return false;
     }
     size_t len = strlen(s);
-    if (len == 0 || len > 31) {
+    if (len == 0 || len > BEDREST_LABEL_MAX_LEN) {
         return false;
     }
     for (size_t i = 0; i < len; i++) {

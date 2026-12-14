@@ -21,8 +21,24 @@
 
 static const char *TAG = "ota";
 
+/* Mirror the config_store.h limits (BEDREST_OTA_URL_BASE_MAX_LEN + 1 and
+ * BEDREST_OTA_TOKEN_MAX_LEN + 1). This component deliberately does not depend
+ * on main/, so the values are duplicated here; keep them in sync. */
 #define OTA_BASE_URL_MAX 160
 #define OTA_TOKEN_MAX    64
+/* Longest release tag we accept. Sized to the version-string constant in
+ * ota_update_version.h: longer tags are rejected rather than truncated, so a
+ * clipped tag can never be mistaken for a valid version. */
+#define OTA_TAG_MAX_LEN BEDREST_VERSION_STR_MAX_LEN
+
+/* URL buffers: base + the longest path suffix we build. Derived from the
+ * literals so a suffix change can't silently outgrow the buffer. */
+#define OTA_URL_LATEST_SUFFIX "/releases/latest"
+#define OTA_URL_DOWNLOAD_PREFIX "/releases/download/"
+#define OTA_ASSET_NAME "bedrest-esp32.bin"
+#define OTA_URL_BUF_LEN \
+    (OTA_BASE_URL_MAX + sizeof(OTA_URL_DOWNLOAD_PREFIX) - 1 + \
+     OTA_TAG_MAX_LEN + sizeof("/") + sizeof(OTA_ASSET_NAME))
 /* Gitea API responses for /releases/latest are small JSON documents. */
 #define OTA_API_BUF_SIZE 1024
 
@@ -151,15 +167,15 @@ bedrest_ota_check_result_t bedrest_ota_check(char *latest, size_t out_size) {
     if (!bedrest_ota_enabled()) {
         return BEDREST_OTA_UPDATE_ERROR;
     }
-    char url[OTA_BASE_URL_MAX + 32];
-    if (!ota_url(url, sizeof(url), "/releases/latest")) {
+    char url[OTA_URL_BUF_LEN];
+    if (!ota_url(url, sizeof(url), OTA_URL_LATEST_SUFFIX)) {
         return BEDREST_OTA_UPDATE_ERROR;
     }
     char body[OTA_API_BUF_SIZE];
     if (ota_http_get(body, sizeof(body), url) != ESP_OK) {
         return BEDREST_OTA_UPDATE_ERROR;
     }
-    char tag[48];
+    char tag[OTA_TAG_MAX_LEN];
     if (!ota_parse_latest_tag(body, tag, sizeof(tag))) {
         ESP_LOGW(TAG, "Could not parse tag_name from releases API response");
         return BEDREST_OTA_UPDATE_ERROR;
@@ -181,26 +197,27 @@ esp_err_t bedrest_ota_install(void (*on_progress)(size_t, size_t, void *),
     }
 
     /* Resolve the latest release tag first so we download exactly one asset. */
-    char url[OTA_BASE_URL_MAX + 64];
-    if (!ota_url(url, sizeof(url), "/releases/latest")) {
+    char url[OTA_URL_BUF_LEN];
+    if (!ota_url(url, sizeof(url), OTA_URL_LATEST_SUFFIX)) {
         return ESP_ERR_INVALID_SIZE;
     }
     char body[OTA_API_BUF_SIZE];
     if (ota_http_get(body, sizeof(body), url) != ESP_OK) {
         return ESP_FAIL;
     }
-    char tag[48];
+    char tag[OTA_TAG_MAX_LEN];
     if (!ota_parse_latest_tag(body, tag, sizeof(tag))) {
         return ESP_FAIL;
     }
 
-    /* Download URL: <base>/releases/download/<tag>/bedrest-esp32.bin — the
-     * same asset name CI attaches in scripts/create-release.sh. */
-    if (!ota_url(url, sizeof(url), "/releases/download/")) {
+    /* Download URL: <base><download prefix><tag>/<asset> — the same asset
+     * name CI attaches in scripts/create-release.sh. */
+    if (!ota_url(url, sizeof(url), OTA_URL_DOWNLOAD_PREFIX)) {
         return ESP_ERR_INVALID_SIZE;
     }
     size_t used = strlen(url);
-    int n = snprintf(url + used, sizeof(url) - used, "%s/bedrest-esp32.bin", tag);
+    int n = snprintf(url + used, sizeof(url) - used, "%s/%s", tag,
+                     OTA_ASSET_NAME);
     if (n <= 0 || (size_t)n >= sizeof(url) - used) {
         return ESP_ERR_INVALID_SIZE;
     }

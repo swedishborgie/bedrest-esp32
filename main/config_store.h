@@ -11,18 +11,46 @@
 #include <stdint.h>
 #include "esp_err.h"
 
+/* Maximum lengths the WiFi driver can actually represent. wifi_sta_config_t
+ * stores ssid[32] and password[64], both NUL-terminated, so a 32-char SSID or
+ * 64-char password would be silently truncated by strlcpy on the way to
+ * esp_wifi_set_config() (wrong AP or confusing failure). Provisioning rejects
+ * anything longer; bedrest_config_load() re-checks stored values and fails
+ * closed (portal re-provision) rather than using a truncated credential.
+ * The buffers below keep one byte of headroom over these limits. */
+#define BEDREST_SSID_MAX_LEN 31
+#define BEDREST_PASS_MAX_LEN 63
+
+/* Bed label: used in MQTT topics, client id and HA device ids, so it is
+ * restricted to [A-Za-z0-9_-] (see bedrest_config_label_valid). */
+#define BEDREST_LABEL_MAX_LEN 31
+
+/* MAC address as "AA:BB:CC:DD:EE:FF" plus NUL. */
+#define BEDREST_MAC_STR_LEN 18
+
+/* MQTT connection fields. Sized generously (URIs and credentials vary); the
+ * portal rejects anything longer rather than storing a truncated value. */
+#define BEDREST_MQTT_URI_MAX_LEN 127
+#define BEDREST_MQTT_USER_MAX_LEN 63
+#define BEDREST_MQTT_PASS_MAX_LEN 63
+
+/* OTA feed settings: base URL of the Gitea repo API root — e.g.
+ * https://git.example/api/v1/repos/OWNER/REPO — to which the OTA component
+ * appends /releases/latest and /releases/download/<tag>/<asset> (empty
+ * disables OTA), plus an optional read-only token for private repos. */
+#define BEDREST_OTA_URL_BASE_MAX_LEN 159
+#define BEDREST_OTA_TOKEN_MAX_LEN 63
+
 typedef struct {
-    char ssid[33];       /* WiFi SSID */
-    char pass[65];       /* WiFi password */
-    char mqtt_uri[128];  /* e.g. mqtt://host:1883 */
-    char mqtt_user[64];  /* may be empty for anonymous */
-    char mqtt_pass[64];  /* may be empty */
-    char bed_mac[18];    /* "AA:BB:CC:DD:EE:FF" */
-    char label[32];      /* bed label used in MQTT topics */
-    char ota_url_base[160]; /* Gitea release base URL, e.g.
-                               https://git.example/api/v1/repos/OWNER/REPO/
-                               releases/download; empty disables OTA checks */
-    char ota_token[64];  /* optional read-only token for private repos */
+    char ssid[BEDREST_SSID_MAX_LEN + 2]; /* WiFi SSID (see max-len notes) */
+    char pass[BEDREST_PASS_MAX_LEN + 2]; /* WiFi password */
+    char mqtt_uri[BEDREST_MQTT_URI_MAX_LEN + 1]; /* e.g. mqtt://host:1883 */
+    char mqtt_user[BEDREST_MQTT_USER_MAX_LEN + 1]; /* may be empty */
+    char mqtt_pass[BEDREST_MQTT_PASS_MAX_LEN + 1]; /* may be empty */
+    char bed_mac[BEDREST_MAC_STR_LEN]; /* "AA:BB:CC:DD:EE:FF" */
+    char label[BEDREST_LABEL_MAX_LEN + 1]; /* bed label used in MQTT topics */
+    char ota_url_base[BEDREST_OTA_URL_BASE_MAX_LEN + 1];
+    char ota_token[BEDREST_OTA_TOKEN_MAX_LEN + 1];
 } bedrest_config_t;
 
 /** Initialize NVS (flash init + partition check). Call once at boot. */
@@ -44,7 +72,7 @@ esp_err_t bedrest_config_erase(void);
 /** Parse cfg->bed_mac into 6 bytes; returns true on success. */
 bool bedrest_config_mac_bytes(const bedrest_config_t *cfg, uint8_t mac[6]);
 
-/** True if `s` is a valid bed label: 1-31 chars of [A-Za-z0-9_-]. Labels
- *  flow into MQTT topics, the client id and HA device ids, so anything else
- *  risks topic/wildcard injection. */
+/** True if `s` is a valid bed label: 1..BEDREST_LABEL_MAX_LEN chars of
+ *  [A-Za-z0-9_-]. Labels flow into MQTT topics, the client id and HA device
+ *  ids, so anything else risks topic/wildcard injection. */
 bool bedrest_config_label_valid(const char *s);
