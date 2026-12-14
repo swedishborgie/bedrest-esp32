@@ -1,15 +1,20 @@
 /**
- * Host-side unit tests for the BedREST protocol encoder.
+ * Host-side unit tests for the BedREST protocol encoder and decoder.
  *
  * Build & run without ESP-IDF:
  *   cc -I components/bedrest_protocol/include test_bed_command.c \
  *      components/bedrest_protocol/bed_command.c -o /tmp/test_bed && /tmp/test_bed
  */
 #include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "bedrest_protocol.h"
+
+static int g_failures;
 
 static void expect_bytes(const char *what, const uint8_t *got, size_t got_len,
                          const uint8_t *want, size_t want_len) {
@@ -19,9 +24,18 @@ static void expect_bytes(const char *what, const uint8_t *got, size_t got_len,
         printf("\n                    want");
         for (size_t i = 0; i < want_len; i++) printf(" %02x", want[i]);
         printf("\n");
-        assert(0);
+        g_failures++;
     }
 }
+
+static void expect_true(const char *what, bool cond) {
+    if (!cond) {
+        printf("FAIL %s\n", what);
+        g_failures++;
+    }
+}
+
+/* ---- fixed commands ---- */
 
 static void test_fixed_commands(void) {
     uint8_t buf[BEDREST_CMD_MAX_LEN];
@@ -47,6 +61,64 @@ static void test_fixed_commands(void) {
     /* Unknown command -> 0. */
     assert(bedrest_encode_fixed("nope", buf, sizeof(buf)) == 0);
 }
+
+/** Every fixed command from bedrest.js commandList must round-trip exactly. */
+static void test_all_fixed_commands_match_js(void) {
+    struct { const char *name; const char *hex; } table[] = {
+        { "antisnore",         "551643" },
+        { "flat",              "550550" },
+        { "footdown",          "550451" },
+        { "footup",            "550257" },
+        { "headdown",          "550356" },
+        { "headup",            "550154" },
+        { "memrecall1",        "551100" },
+        { "memrecall2",        "551200" },
+        { "memrecall3",        "551300" },
+        { "memrecall4",        "551400" },
+        { "memsave1",          "552100" },
+        { "memsave2",          "552200" },
+        { "memsave3",          "552300" },
+        { "memsave4",          "552400" },
+        { "massagefootdown",   "553461" },
+        { "massagefootup",     "553267" },
+        { "massageheaddown",   "553366" },
+        { "massageheadup",     "553164" },
+        { "stopmotion",        "55FFAA" },
+        { "stoptimer",         "550001" },
+        { "lighttoggle",       "555B" },
+        { "zerog",             "551540" },
+        { "stopmassage",       "553560" },
+        { "stopmassagemotion", "550055" },
+    };
+    uint8_t buf[BEDREST_CMD_MAX_LEN];
+    for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+        size_t want_len = strlen(table[i].hex) / 2;
+        uint8_t want[BEDREST_CMD_MAX_LEN];
+        for (size_t b = 0; b < want_len; b++) {
+            unsigned byte;
+            sscanf(table[i].hex + 2 * b, "%2x", &byte);
+            want[b] = (uint8_t)byte;
+        }
+        size_t n = bedrest_encode_fixed(table[i].name, buf, sizeof(buf));
+        expect_true(table[i].name, n == want_len);
+        char what[64];
+        snprintf(what, sizeof(what), "fixed:%s", table[i].name);
+        expect_bytes(what, buf, n, want, want_len);
+    }
+}
+
+/** NULL / tiny-buffer guards. */
+static void test_fixed_edge_cases(void) {
+    uint8_t buf[BEDREST_CMD_MAX_LEN];
+    assert(bedrest_encode_fixed(NULL, buf, sizeof(buf)) == 0);
+    assert(bedrest_encode_fixed("flat", NULL, sizeof(buf)) == 0);
+    /* Buffer smaller than the packet -> rejected. */
+    assert(bedrest_encode_fixed("flat", buf, 2) == 0);
+    /* Exact-size buffer works. */
+    assert(bedrest_encode_fixed("lighttoggle", buf, 2) == 2);
+}
+
+/* ---- argument commands ---- */
 
 static void test_arg_commands(void) {
     uint8_t buf[BEDREST_CMD_MAX_LEN];
@@ -87,9 +159,103 @@ static void test_arg_commands(void) {
     assert(bedrest_encode_arg("nope", 1, buf, sizeof(buf)) == 0);
 }
 
+/** Checksum property: for every single-byte-arg command and every in-range
+ *  value, the trailing byte equals XOR of all preceding bytes (matches
+ *  bedrest.js). Also verifies byte-order of the 2-byte lighttimer arg. */
+static void test_arg_checksum_property(void) {
+    uint8_t buf[BEDREST_CMD_MAX_LEN];
+    for (size_t i = 0; i < bedrest_arg_cmd_count(); i++) {
+        const bedrest_arg_cmd_t *cmd = bedrest_arg_cmd_at(i);
+        for (uint32_t v = cmd->min; v <= cmd->max; v++) {
+            size_t n = bedrest_encode_arg(cmd->name, v, buf, sizeof(buf));
+            char what[64];
+            snprintf(what, sizeof(what), "%s=%u len", cmd->name, (unsigned)v);
+            expect_true(what, n == cmd->len);
+            if (n != cmd->len) {
+                continue;
+            }
+            /* Template bytes outside the arg slot must be preserved. */
+            for (size_t b = 0; b < cmd->len; b++) {
+                bool in_arg = (b >= cmd->arg_pos && b < cmd->arg_pos + cmd->arg_len);
+                if (!in_arg && b != cmd->len - 1) {
+                    expect_true(what, buf[b] == cmd->command[b]);
+                }
+            }
+            /* Argument injected big-endian for 2-byte args. */
+            if (cmd->arg_len == 2) {
+                expect_true(what, buf[cmd->arg_pos] == ((v >> 8) & 0xFF));
+                expect_true(what, buf[cmd->arg_pos + 1] == (v & 0xFF));
+            } else {
+                /* Single-byte arg: trailing checksum = XOR of the rest. */
+                uint8_t sum = 0;
+                for (size_t b = 0; b < cmd->len - 1; b++) sum ^= buf[b];
+                expect_true(what, buf[cmd->len - 1] == sum);
+            }
+        }
+    }
+}
+
+static void test_arg_edge_cases(void) {
+    uint8_t buf[BEDREST_CMD_MAX_LEN];
+    assert(bedrest_encode_arg(NULL, 1, buf, sizeof(buf)) == 0);
+    assert(bedrest_encode_arg("headposition", 1, NULL, sizeof(buf)) == 0);
+    /* Buffer too small. */
+    assert(bedrest_encode_arg("headposition", 1, buf, 3) == 0);
+    assert(bedrest_encode_arg("lighttimer", 1, buf, 3) == 0);
+    /* lighttimer full range. */
+    assert(bedrest_encode_arg("lighttimer", 0xFFFF, buf, sizeof(buf)) == 4);
+    assert(bedrest_encode_arg("lighttimer", 0x10000, buf, sizeof(buf)) == 0);
+    /* Iteration API bounds. */
+    assert(bedrest_arg_cmd_at(bedrest_arg_cmd_count()) == NULL);
+}
+
+/* ---- MQTT command JSON dispatch (mirrors main.c handle_command) ---- */
+
+/**
+ * The firmware parses {"cmd":"name","arg":"hex"} payloads and encodes them.
+ * Verify the hex-string-to-value conversion used there behaves for all
+ * documented argument formats, including the edge values.
+ */
+static void test_mqtt_hex_arg_conversion(void) {
+    uint8_t buf[BEDREST_CMD_MAX_LEN];
+
+    struct { const char *cmd; const char *arg_hex; uint32_t value; } cases[] = {
+        { "headposition", "0", 0x00 },
+        { "headposition", "64", 0x64 },      /* decimal-looking hex: 100 */
+        { "headposition", "32", 0x32 },      /* 50 */
+        { "footmassage", "a", 0x0a },        /* single hex digit, max level */
+        { "lightbrightness", "7c", 0x7c },
+        { "lighttimer", "ffff", 0xFFFF },
+        { "fullbodymassage", "44", 0x44 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint32_t v = (uint32_t)strtoul(cases[i].arg_hex, NULL, 16);
+        char what[80];
+        snprintf(what, sizeof(what), "hex:%s=%s", cases[i].cmd, cases[i].arg_hex);
+        expect_true(what, v == cases[i].value);
+        size_t n = bedrest_encode_arg(cases[i].cmd, v, buf, sizeof(buf));
+        expect_true(what, n > 0);
+    }
+
+    /* Out-of-range hex strings must be rejected by the encoder. */
+    assert(bedrest_encode_arg("headposition",
+                              (uint32_t)strtoul("65", NULL, 16), buf, sizeof(buf)) == 0);
+    assert(bedrest_encode_arg("headmassage",
+                              (uint32_t)strtoul("b", NULL, 16), buf, sizeof(buf)) == 0);
+}
+
 int main(void) {
     test_fixed_commands();
+    test_all_fixed_commands_match_js();
+    test_fixed_edge_cases();
     test_arg_commands();
+    test_arg_checksum_property();
+    test_arg_edge_cases();
+    test_mqtt_hex_arg_conversion();
+    if (g_failures) {
+        printf("%d test failure(s).\n", g_failures);
+        return 1;
+    }
     printf("All protocol tests passed.\n");
     return 0;
 }

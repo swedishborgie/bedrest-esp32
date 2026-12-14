@@ -50,6 +50,14 @@ jobs:
         docker cp $CID:/src/build/bootloader/bootloader.bin build/bootloader/
         docker cp $CID:/src/build/partition_table/partition-table.bin build/partition_table/
         docker cp $CID:/src/build/ota_data_initial.bin build/
+        # Merge all images into one file flashable at offset 0x0 (no IDF needed).
+        docker run --rm -v "$PWD/build:/out" bedrest-firmware:${{ steps.version.outputs.version }} \
+          bash -c ". \$IDF_PATH/export.sh >/dev/null && esptool.py --chip esp32s3 merge_bin \
+            -o /out/bedrest-esp32-merged.bin --flash_mode dio --flash_freq 80m --flash_size 8MB \
+            0x0 build/bootloader/bootloader.bin \
+            0x8000 build/partition_table/partition-table.bin \
+            0xf000 build/ota_data_initial.bin \
+            0x20000 build/bedrest-esp32.bin"
         docker rm $CID
 
     - name: Print firmware info
@@ -61,7 +69,7 @@ jobs:
         echo "" >> $GITHUB_STEP_SUMMARY
         echo "| File | Size | SHA256 |" >> $GITHUB_STEP_SUMMARY
         echo "|------|------|--------|" >> $GITHUB_STEP_SUMMARY
-        for f in build/bedrest-esp32.bin build/bootloader/bootloader.bin build/partition_table/partition-table.bin build/ota_data_initial.bin; do
+        for f in build/bedrest-esp32-merged.bin build/bedrest-esp32.bin build/bootloader/bootloader.bin build/partition_table/partition-table.bin build/ota_data_initial.bin; do
           if [ -f "$f" ]; then
             SIZE=$(stat -c%s "$f")
             HASH=$(sha256sum "$f" | cut -d' ' -f1)

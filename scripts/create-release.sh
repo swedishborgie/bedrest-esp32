@@ -88,7 +88,8 @@ fi
 echo "Release id: $RID"
 
 # Attach firmware binaries (skip any that already exist)
-for f in build/bedrest-esp32.bin \
+for f in build/bedrest-esp32-merged.bin \
+         build/bedrest-esp32.bin \
          build/bootloader/bootloader.bin \
          build/partition_table/partition-table.bin \
          build/ota_data_initial.bin; do
