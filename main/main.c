@@ -26,6 +26,7 @@
 
 #include "bedrest_protocol.h"
 #include "ble_bed.h"
+#include "motion_control.h"
 #include "ota_update.h"
 #include "util.h"
 #include "config_store.h"
@@ -108,33 +109,6 @@ static bool wifi_start_sta(void) {
 
 /* ---- MQTT ---- */
 static esp_mqtt_client_handle_t s_mqtt;
-
-/* Motion-watchdog state: hold-to-move commands latch until stopped. If the
- * release message is ever lost (HA restart, WiFi blip) the watchdog force-
- * stops after CONFIG_BEDREST_MOTION_WATCHDOG_MS, and position-limit reached
- * also auto-stops. */
-/* Accepted hold-to-move timeout window (ms); also shown in the error message
- * when a command falls outside it. */
-#define MOTION_TIMEOUT_MIN_MS 200
-#define MOTION_TIMEOUT_MAX_MS 120000
-
-#define MOTION_POSITION_MASK 0x0F /* headup/headdown/footup/footdown bits */
-#define MOTION_MASSAGE_MASK  0xF0 /* massageheadup/.../massagefootdown bits */
-/* One latch slot per motion command bit (8 bits across both masks). Sized
- * from the masks so adding/removing a motion command can't silently drop a
- * deadline; the compile-time check below enforces it. */
-#define MOTION_MAX_COMMANDS  8
-_Static_assert(__builtin_popcount((unsigned)(MOTION_POSITION_MASK |
-                                             MOTION_MASSAGE_MASK)) ==
-                   MOTION_MAX_COMMANDS,
-               "MOTION_MAX_COMMANDS must equal the number of motion bits");
-static uint8_t s_motion_active;   /* bitmask of active motion commands */
-/** Per-command stop deadlines; index i corresponds to bit (1 << i). */
-static TickType_t s_motion_deadline[MOTION_MAX_COMMANDS];
-static bool s_motion_timer_running;
-/* Guards s_motion_active / s_motion_timer_running: written from the MQTT
- * event task, read/cleared from the watchdog task and the NimBLE host task. */
-static portMUX_TYPE s_motion_lock = portMUX_INITIALIZER_UNLOCKED;
 
 /* Largest command payload we accept; oversized or fragmented messages are
  * rejected rather than reassembled (see MQTT_EVENT_DATA below). */
@@ -253,8 +227,7 @@ static void mqtt_publish_availability(bool online) {
     mqtt_publish_retained(s_topic_avail, online ? "online" : "offline");
 }
 
-static void motion_stop_all(const char *reason);
-static void handle_motion_stop(const char *cmd_name);
+
 
 /* ---- OTA state (HA-facing) ---- */
 
@@ -387,81 +360,16 @@ static esp_err_t bedrest_send_command(const char *cmd_name, bool has_value,
     return bedrest_ble_send(packet, len);
 }
 
-/** Force-stop all latched motion (watchdog or limit reached).
- *  Called from the watchdog task and the NimBLE host task; the latch state
- *  is swapped atomically so a concurrent re-latch can't be silently dropped
- *  (worst case without the critical section: a redundant stop packet). */
-static void motion_stop_all(const char *reason) {
-    uint8_t active;
-    portENTER_CRITICAL(&s_motion_lock);
-    active = s_motion_active;
-    s_motion_active = 0;
-    s_motion_timer_running = false;
-    portEXIT_CRITICAL(&s_motion_lock);
+/** Send one fixed bed command over BLE; used by the motion watchdog to
+ *  force-stop latched motion (see motion_control_start). */
+static esp_err_t motion_send_stop_cmd(const char *cmd_name) {
+    return bedrest_send_command(cmd_name, false, 0);
+}
 
-    if (active == 0) {
-        return;
-    }
-    ESP_LOGW(TAG, "Motion watchdog: force-stopping (%s)", reason);
-    if (active & MOTION_MASSAGE_MASK) {
-        bedrest_send_command("stopmassagemotion", false, 0);
-    }
-    if (active & MOTION_POSITION_MASK) {
-        bedrest_send_command("stopmotion", false, 0);
-    }
+/** Watchdog force-stop notifier: report on the command response topic so
+ *  HA/logs see why motion was cut (mirrors the pre-refactor behavior). */
+static void motion_watchdog_stopped(const char *reason) {
     mqtt_publish_cmd_response("watchdog", false, reason);
-}
-
-/** Watchdog task: force-stop motion if a hold was never released. */
-static void motion_watchdog_task(void *arg) {
-    for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
-        if (!s_motion_timer_running || s_motion_active == 0) {
-            continue;
-        }
-        TickType_t now = xTaskGetTickCount();
-        bool expired = false;
-        portENTER_CRITICAL(&s_motion_lock);
-        for (int i = 0; i < MOTION_MAX_COMMANDS; i++) {
-            if ((s_motion_active & (1u << i)) && now >= s_motion_deadline[i]) {
-                expired = true;
-                break;
-            }
-        }
-        portEXIT_CRITICAL(&s_motion_lock);
-        if (expired) {
-            motion_stop_all("watchdog timeout");
-        }
-    }
-}
-
-static void mqtt_start_watchdog(void) {
-    xTaskCreate(motion_watchdog_task, "motion_wd", 3072, NULL, 4, NULL);
-}
-
-/* Latch bits for the position commands; the massage-command bits (0x10-0x80)
- * only ever need "some massage motion is active", covered by
- * MOTION_MASSAGE_MASK. Named here so the position-limit auto-stop below can
- * reference them instead of bare hex values. */
-#define MOTION_BIT_HEADUP    0x01
-#define MOTION_BIT_HEADDOWN  0x02
-#define MOTION_BIT_FOOTUP    0x04
-#define MOTION_BIT_FOOTDOWN  0x08
-
-/** Bit index of a motion command in s_motion_active, or -1. */
-static int motion_bit(const char *cmd_name) {
-    static const struct { const char *name; uint8_t bit; } bits[] = {
-        {"headup", MOTION_BIT_HEADUP}, {"headdown", MOTION_BIT_HEADDOWN},
-        {"footup", MOTION_BIT_FOOTUP}, {"footdown", MOTION_BIT_FOOTDOWN},
-        {"massageheadup", 0x10}, {"massageheaddown", 0x20},
-        {"massagefootup", 0x40}, {"massagefootdown", 0x80},
-    };
-    for (size_t i = 0; i < sizeof(bits) / sizeof(bits[0]); i++) {
-        if (strcmp(cmd_name, bits[i].name) == 0) {
-            return bits[i].bit;
-        }
-    }
-    return -1;
 }
 
 /**
@@ -541,7 +449,7 @@ static void handle_command_json(const char *json) {
             (strcmp(cmd_name, "stopmotion") == 0 ||
              strcmp(cmd_name, "stopmassagemotion") == 0 ||
              strcmp(cmd_name, "stopmassage") == 0)) {
-            handle_motion_stop(cmd_name);
+            motion_handle(cmd_name, 0);
             mqtt_publish_cmd_response(cmd_name, true, NULL);
             cJSON_Delete(root);
             return;
@@ -558,12 +466,12 @@ static void handle_command_json(const char *json) {
             return;
         }
 
-        int bit = -1;
+        bool is_motion = err == NULL && motion_is_motion_command(cmd_name);
         if (err == NULL) {
-            bit = motion_bit(cmd_name);
-
             /* Reject commands that need a value if none was given, and vice
-             * versa, so typos fail loudly instead of silently no-oping. */
+             * versa, so typos fail loudly instead of silently no-oping.
+             * Motion commands are not parameterized, so they fall in the
+             * "does not take 'value'" case like any other fixed command. */
             size_t argc = bedrest_arg_cmd_count();
             bool wants_value = false;
             for (size_t i = 0; i < argc; i++) {
@@ -588,35 +496,11 @@ static void handle_command_json(const char *json) {
             }
         }
 
-        if (err == NULL && bit >= 0) {
-            /* Latch motion: record it and arm the watchdog. A later
-             * stopmotion/stopmassagemotion clears the matching bits.
-             * `bit` is always one of MOTION_MAX_COMMANDS single bits (it
-             * comes from the motion_bit() table), so exactly one slot in
-             * s_motion_deadline[] matches; assert that rather than silently
-             * falling back to a wrong index. */
-            int idx = -1;
-            for (int b = 0; b < MOTION_MAX_COMMANDS; b++) {
-                if (bit == (int)(1u << b)) {
-                    idx = b;
-                    break;
-                }
-            }
-            if (idx < 0) {
-                ESP_LOGE(TAG, "motion bit %d outside latch table", bit);
-                cJSON_Delete(root);
-                return;
-            }
-            unsigned eff_timeout = timeout_ms > 0
-                                       ? timeout_ms
-                                       : CONFIG_BEDREST_MOTION_WATCHDOG_MS;
-            portENTER_CRITICAL(&s_motion_lock);
-            s_motion_active |= bit;
-            s_motion_deadline[idx] = xTaskGetTickCount() + pdMS_TO_TICKS(eff_timeout);
-            s_motion_timer_running = true;
-            portEXIT_CRITICAL(&s_motion_lock);
-            ESP_LOGI(TAG, "Motion command %s latched (timeout %u ms)", cmd_name,
-                     eff_timeout);
+        if (err == NULL && is_motion) {
+            /* Latch motion: record it and arm the watchdog (motion_control).
+             * A later stopmotion/stopmassagemotion clears the latch. The
+             * packet itself was already sent above. */
+            motion_handle(cmd_name, timeout_ms);
         }
 
         if (err != NULL) {
@@ -632,22 +516,6 @@ static void handle_command_json(const char *json) {
     }
 
     cJSON_Delete(root);
-}
-
-/** Stop-motion commands clear the watchdog latch for their group.
- *  Forward-declared above handle_command_json, which calls it. */
-static void handle_motion_stop(const char *cmd_name) {
-    portENTER_CRITICAL(&s_motion_lock);
-    if (strcmp(cmd_name, "stopmotion") == 0) {
-        s_motion_active &= (uint8_t)~MOTION_POSITION_MASK;
-    } else if (strcmp(cmd_name, "stopmassagemotion") == 0 ||
-               strcmp(cmd_name, "stopmassage") == 0) {
-        s_motion_active &= (uint8_t)~MOTION_MASSAGE_MASK;
-    }
-    if (s_motion_active == 0) {
-        s_motion_timer_running = false;
-    }
-    portEXIT_CRITICAL(&s_motion_lock);
 }
 
 /** Publish one retained state topic with a bare numeric payload. Sized from
@@ -683,22 +551,10 @@ static void on_bed_status(const bedrest_status_t *st, void *ctx) {
     /* Position-limit auto-stop: while a direction-specific motion command is
      * latched, reaching the end of travel in that direction means the bed
      * can't move further — stop instead of stalling the motor. */
-    if (s_motion_active & MOTION_POSITION_MASK) {
-        bool limit =
-            /* headup drives head_pos up; headdown drives it down */
-            (st->head_pos >= BED_POSITION_MAX &&
-             (s_motion_active & MOTION_BIT_HEADUP)) ||
-            (st->head_pos <= BED_POSITION_MIN &&
-             (s_motion_active & MOTION_BIT_HEADDOWN)) ||
-            /* footup drives foot_pos up; footdown drives it down */
-            (st->foot_pos >= BED_POSITION_MAX &&
-             (s_motion_active & MOTION_BIT_FOOTUP)) ||
-            (st->foot_pos <= BED_POSITION_MIN &&
-             (s_motion_active & MOTION_BIT_FOOTDOWN));
-        if (limit) {
-            ESP_LOGI(TAG, "Position limit reached during motion; stopping");
-            motion_stop_all("position limit reached");
-        }
+    if (motion_position_limit_reached(st->head_pos, st->foot_pos)) {
+        ESP_LOGI(TAG, "Position limit reached during motion; stopping");
+        motion_force_stop("position limit reached", true);
+        mqtt_publish_cmd_response("watchdog", false, "position limit reached");
     }
 }
 
@@ -981,7 +837,7 @@ void app_main(void) {
         return;
     }
     mqtt_start();
-    mqtt_start_watchdog();
+    motion_control_start(motion_send_stop_cmd, motion_watchdog_stopped);
 
     uint8_t mac[BEDREST_MAC_BYTES];
     if (!bedrest_config_mac_bytes(&s_cfg, mac)) {
