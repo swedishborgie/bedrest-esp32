@@ -19,6 +19,12 @@ static esp_err_t get_str(nvs_handle_t h, const char *key, char *dst, size_t len)
         dst[0] = '\0';
         return ESP_OK; /* treat missing as empty */
     }
+    if (err != ESP_OK) {
+        /* Corrupt or oversized entry: leave dst empty so validation fails
+         * loudly instead of using a partially-read value. */
+        dst[0] = '\0';
+        ESP_LOGE(TAG, "reading '%s' failed: %s", key, esp_err_to_name(err));
+    }
     return err;
 }
 
@@ -53,6 +59,9 @@ bool bedrest_config_load(bedrest_config_t *cfg) {
         goto validate;
     }
 
+    /* Read errors (corrupt/oversized NVS entries) are logged by get_str and
+     * leave the field empty; validation below then fails closed and sends us
+     * to the portal. Missing keys are treated as empty, not an error. */
     get_str(h, "ssid", cfg->ssid, sizeof(cfg->ssid));
     get_str(h, "pass", cfg->pass, sizeof(cfg->pass));
     get_str(h, "mqtt_uri", cfg->mqtt_uri, sizeof(cfg->mqtt_uri));

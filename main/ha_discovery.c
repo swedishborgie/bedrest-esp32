@@ -1,11 +1,24 @@
 #include "ha_discovery.h"
 
+#include <stdarg.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "cJSON.h"
+
+/** Format into buf, returning false if the result would truncate. Internal
+ *  buffers are sized for the validated input limits; this makes any future
+ *  size change fail loudly instead of emitting a truncated config. */
+static bool fmt_or_fail(char *buf, size_t size, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, size, fmt, ap);
+    va_end(ap);
+    return n >= 0 && (size_t)n < size;
+}
 
 /** Build one discovery config document with cJSON so every free-form string
  *  (name, object id, device fields) is escaped by the library. `out` receives
@@ -31,7 +44,7 @@ size_t ha_discovery_config(char *out, size_t out_size,
             ok = false;
         } else {
             char stat_t[64];
-            snprintf(stat_t, sizeof(stat_t), "~/state/%s", e->attr);
+            ok = fmt_or_fail(stat_t, sizeof(stat_t), "~/state/%s", e->attr);
             ok = cJSON_AddStringToObject(root, "cmd_t", "~/cmd") &&
                  cJSON_AddStringToObject(root, "stat_t", stat_t) &&
                  cJSON_AddNumberToObject(root, "min", e->min_val) &&
@@ -71,8 +84,9 @@ size_t ha_discovery_config(char *out, size_t out_size,
             ok = false;
         } else {
             char tpl[160];
-            snprintf(tpl, sizeof(tpl),
-                     "{\"cmd\":\"%s\",\"value\":{{ value }}}", e->object_id);
+            ok = fmt_or_fail(tpl, sizeof(tpl),
+                             "{\"cmd\":\"%s\",\"value\":{{ value }}}",
+                             e->object_id);
             /* The template contains HA {{ value }} placeholders inside a
              * JSON string; cJSON escapes the braces harmlessly (they are not
              * special in JSON) and HA unescapes them back. */
@@ -108,8 +122,9 @@ size_t ha_discovery_config(char *out, size_t out_size,
                  cJSON_AddStringToObject(dev, "mdl", "MotionSIGNATURE");
         }
         char uniq[96];
-        snprintf(uniq, sizeof(uniq), "%s_%s", e->device_id, e->object_id);
-        ok = ok && cJSON_AddStringToObject(root, "uniq_id", uniq);
+        ok = ok && fmt_or_fail(uniq, sizeof(uniq), "%s_%s", e->device_id,
+                               e->object_id) &&
+             cJSON_AddStringToObject(root, "uniq_id", uniq);
     }
 
     size_t result = 0;

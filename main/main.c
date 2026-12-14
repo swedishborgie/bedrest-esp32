@@ -7,6 +7,7 @@
  *   over an open SoftAP; credentials are stored in NVS, not compiled in.
  */
 #include <inttypes.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -137,20 +138,42 @@ static char s_topic_state_foot_pos[64];
 static char s_topic_state_head_massage[64];
 static char s_topic_state_foot_massage[64];
 
-static void mqtt_topics_init(void) {
-    snprintf(s_topic_base, sizeof(s_topic_base), "bedrest/%s", s_cfg.label);
-    snprintf(s_topic_cmd, sizeof(s_topic_cmd), "%s/cmd", s_topic_base);
-    snprintf(s_topic_resp, sizeof(s_topic_resp), "%s/cmd/response", s_topic_base);
-    snprintf(s_topic_avail, sizeof(s_topic_avail), "%s/availability", s_topic_base);
-    snprintf(s_topic_status, sizeof(s_topic_status), "%s/status", s_topic_base);
-    snprintf(s_topic_state_head_pos, sizeof(s_topic_state_head_pos),
-             "%s/state/head_pos", s_topic_base);
-    snprintf(s_topic_state_foot_pos, sizeof(s_topic_state_foot_pos),
-             "%s/state/foot_pos", s_topic_base);
-    snprintf(s_topic_state_head_massage, sizeof(s_topic_state_head_massage),
-             "%s/state/head_massage", s_topic_base);
-    snprintf(s_topic_state_foot_massage, sizeof(s_topic_state_foot_massage),
-             "%s/state/foot_massage", s_topic_base);
+/** Format into buf, failing loudly on truncation. Topic buffers are sized
+ *  for the max label (31 chars) + longest suffix; this check exists so a
+ *  future label-length change can't silently produce truncated topics. */
+static bool fmt_or_fail(char *buf, size_t size, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, size, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= size) {
+        ESP_LOGE(TAG, "Topic buffer too small (%zu): truncation avoided", size);
+        return false;
+    }
+    return true;
+}
+
+static bool mqtt_topics_init(void) {
+    bool ok = fmt_or_fail(s_topic_base, sizeof(s_topic_base), "bedrest/%s",
+                          s_cfg.label);
+    ok &= fmt_or_fail(s_topic_cmd, sizeof(s_topic_cmd), "%s/cmd", s_topic_base);
+    ok &= fmt_or_fail(s_topic_resp, sizeof(s_topic_resp), "%s/cmd/response",
+                      s_topic_base);
+    ok &= fmt_or_fail(s_topic_avail, sizeof(s_topic_avail), "%s/availability",
+                      s_topic_base);
+    ok &= fmt_or_fail(s_topic_status, sizeof(s_topic_status), "%s/status",
+                      s_topic_base);
+    ok &= fmt_or_fail(s_topic_state_head_pos, sizeof(s_topic_state_head_pos),
+                      "%s/state/head_pos", s_topic_base);
+    ok &= fmt_or_fail(s_topic_state_foot_pos, sizeof(s_topic_state_foot_pos),
+                      "%s/state/foot_pos", s_topic_base);
+    ok &= fmt_or_fail(s_topic_state_head_massage,
+                      sizeof(s_topic_state_head_massage), "%s/state/head_massage",
+                      s_topic_base);
+    ok &= fmt_or_fail(s_topic_state_foot_massage,
+                      sizeof(s_topic_state_foot_massage),
+                      "%s/state/foot_massage", s_topic_base);
+    return ok;
 }
 
 static void mqtt_publish_retained(const char *topic, const char *payload) {
@@ -492,14 +515,21 @@ static void on_bed_link(bool connected, void *ctx) {
 
 /** Publish retained Home Assistant discovery configs for every entity. */
 static void mqtt_publish_ha_discovery(void) {
+    if (s_mqtt == NULL) {
+        return; /* called from the event task; be defensive */
+    }
     char cfg[HA_DISCOVERY_MAX_LEN];
     char topic[160];
 
-    /* All entities share one HA device per bed. */
+    /* All entities share one HA device per bed. Label is validated to
+     * [A-Za-z0-9_-]{1,31} at config load, so these cannot truncate; the
+     * fmt_or_fail check guards against future length changes. */
     char device_id[48];
     char device_name[48];
-    snprintf(device_id, sizeof(device_id), "bedrest_%s", s_cfg.label);
-    snprintf(device_name, sizeof(device_name), "%s Bed", s_cfg.label);
+    if (!fmt_or_fail(device_id, sizeof(device_id), "bedrest_%s", s_cfg.label) ||
+        !fmt_or_fail(device_name, sizeof(device_name), "%s Bed", s_cfg.label)) {
+        return;
+    }
 
     ha_discovery_entity_t e = {0};
     e.base_topic = s_topic_base;
@@ -516,10 +546,11 @@ static void mqtt_publish_ha_discovery(void) {
         size_t n = ha_discovery_config(cfg, sizeof(cfg), &e);         \
         if (n == 0) {                                                 \
             ESP_LOGE(TAG, "Discovery config failed: %s", obj_);       \
+        } else if (!fmt_or_fail(topic, sizeof(topic),                 \
+                                "homeassistant/%s/bedrest_%s_%s/config", \
+                                cmp_, s_cfg.label, obj_)) {          \
+            /* truncation avoided; skip this entity */               \
         } else {                                                      \
-            snprintf(topic, sizeof(topic),                            \
-                     "homeassistant/%s/bedrest_%s_%s/config",         \
-                     cmp_, s_cfg.label, obj_);                       \
             esp_mqtt_client_publish(s_mqtt, topic, cfg, n, 0, 1);     \
         }                                                             \
     } while (0)
@@ -648,10 +679,14 @@ static void mqtt_start(void) {
     }
 
     /* Stable client id + last will so the broker (and Home Assistant's
-     * availability tracking) can tell when this device dies ungracefully. */
-    char client_id[48];
-    snprintf(client_id, sizeof(client_id), "bedrest-%s", s_cfg.label);
-    cfg.credentials.client_id = client_id;
+     * availability tracking) can tell when this device dies ungracefully.
+     * esp_mqtt_client_init copies the client id, so a stack buffer is fine. */
+    static char s_client_id[48];
+    if (!fmt_or_fail(s_client_id, sizeof(s_client_id), "bedrest-%s",
+                     s_cfg.label)) {
+        return; /* label unexpectedly too long; refuse to start MQTT */
+    }
+    cfg.credentials.client_id = s_client_id;
     cfg.session.last_will.topic = s_topic_avail;
     cfg.session.last_will.msg = "offline";
     cfg.session.last_will.msg_len = 7;
@@ -700,7 +735,10 @@ void app_main(void) {
         return;
     }
 
-    mqtt_topics_init();
+    if (!mqtt_topics_init()) {
+        ESP_LOGE(TAG, "Topic construction failed; not starting MQTT");
+        return;
+    }
     mqtt_start();
     mqtt_start_watchdog();
 

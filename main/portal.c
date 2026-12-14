@@ -202,16 +202,22 @@ static int read_body(httpd_req_t *req, char *buf, size_t buf_size) {
     return received;
 }
 
-/** Extract one required/optional string field into dst (bounded). Missing or
- *  non-string fields leave dst untouched (caller pre-zeroed cfg). */
-static bool get_field_str(const cJSON *obj, const char *key, char *dst,
-                          size_t dst_size) {
+/** Extract one string field into dst (bounded). Returns:
+ *   1 = copied in full (or absent/empty and dst left as-is)
+ *   0 = field absent or not a string (optional fields: fine)
+ *  -1 = present but too long for dst — callers reject rather than store a
+ *      silently truncated value (e.g. a clipped WiFi password). */
+static int get_field_str(const cJSON *obj, const char *key, char *dst,
+                         size_t dst_size) {
     const cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, key);
     if (item == NULL || !cJSON_IsString(item)) {
-        return false;
+        return 0;
     }
-    strlcpy(dst, item->valuestring, dst_size); /* silently truncates long input */
-    return true;
+    if (strlen(item->valuestring) >= dst_size) {
+        return -1;
+    }
+    strlcpy(dst, item->valuestring, dst_size);
+    return 1;
 }
 
 static esp_err_t handle_save(httpd_req_t *req) {
@@ -238,14 +244,20 @@ static esp_err_t handle_save(httpd_req_t *req) {
     bedrest_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
 
-    get_field_str(root, "ssid", cfg.ssid, sizeof(cfg.ssid));
-    get_field_str(root, "pass", cfg.pass, sizeof(cfg.pass));
-    get_field_str(root, "mqtt_uri", cfg.mqtt_uri, sizeof(cfg.mqtt_uri));
-    get_field_str(root, "mqtt_user", cfg.mqtt_user, sizeof(cfg.mqtt_user));
-    get_field_str(root, "mqtt_pass", cfg.mqtt_pass, sizeof(cfg.mqtt_pass));
-    get_field_str(root, "bed_mac", cfg.bed_mac, sizeof(cfg.bed_mac));
-    get_field_str(root, "label", cfg.label, sizeof(cfg.label));
+    bool too_long = false;
+    too_long |= get_field_str(root, "ssid", cfg.ssid, sizeof(cfg.ssid)) < 0;
+    too_long |= get_field_str(root, "pass", cfg.pass, sizeof(cfg.pass)) < 0;
+    too_long |= get_field_str(root, "mqtt_uri", cfg.mqtt_uri, sizeof(cfg.mqtt_uri)) < 0;
+    too_long |= get_field_str(root, "mqtt_user", cfg.mqtt_user, sizeof(cfg.mqtt_user)) < 0;
+    too_long |= get_field_str(root, "mqtt_pass", cfg.mqtt_pass, sizeof(cfg.mqtt_pass)) < 0;
+    too_long |= get_field_str(root, "bed_mac", cfg.bed_mac, sizeof(cfg.bed_mac)) < 0;
+    too_long |= get_field_str(root, "label", cfg.label, sizeof(cfg.label)) < 0;
     cJSON_Delete(root);
+
+    if (too_long) {
+        return send_response(req, "application/json",
+                             "{\"ok\":false,\"error\":\"field too long\"}", -1);
+    }
 
     uint8_t mac[6];
     if (cfg.ssid[0] == '\0' || cfg.mqtt_uri[0] == '\0' ||
@@ -308,9 +320,10 @@ done_names:
 
     uint8_t resp[512];
     /* The response mirrors the query up to q, then appends exactly one
-     * 14-byte answer record (C0 0C pointer + type/class/ttl/rdlen/rdata).
-     * Bound-check before writing, not after. */
-    if ((size_t)(q - pkt) + 14 > sizeof(resp)) {
+     * answer record: C0 0C name pointer (2) + type (2) + class (2) + ttl (4)
+     * + rdlen (2) + 4-byte rdata = 16 bytes. Bound-check before writing,
+     * not after. */
+    if ((size_t)(q - pkt) + 16 > sizeof(resp)) {
         return;
     }
     memcpy(resp, pkt, (size_t)(q - pkt));

@@ -48,7 +48,13 @@ static void parse_notification(const struct os_mbuf *om) {
     if (len <= 0 || len > (int)sizeof(data)) {
         return;
     }
-    /* Single-mbuf notifications cover us: the bed frames are < 10 bytes. */
+    /* Single-mbuf notifications cover us: the bed frames are < 10 bytes.
+     * Verify the first segment actually holds `len` bytes before copying,
+     * so a fragmented notification can't read past the mbuf chain. */
+    if (om->om_len < len) {
+        ESP_LOGW(TAG, "Notification spans multiple mbufs; ignoring");
+        return;
+    }
     os_mbuf_copydata(om, 0, len, data);
 
     if (len < 2) {
@@ -228,7 +234,7 @@ esp_err_t bedrest_ble_start(const uint8_t bed_mac[6], const char *label,
                             bedrest_status_cb_t on_status, void *user_ctx,
                             bedrest_link_cb_t on_link) {
     memcpy(s_bed.mac, bed_mac, 6);
-    strncpy(s_bed.label, label ? label : "bed", sizeof(s_bed.label) - 1);
+    strlcpy(s_bed.label, label ? label : "bed", sizeof(s_bed.label));
     s_bed.on_status = on_status;
     s_bed.user_ctx = user_ctx;
     s_bed.on_link = on_link;
