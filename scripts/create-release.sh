@@ -76,10 +76,11 @@ if [ "$CODE" != "201" ] && [ "$CODE" != "200" ]; then
 fi
 
 if [ "$CODE" = "201" ] || [ "$CODE" = "200" ]; then
-    RID=$(sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' "$CREATE_FILE" | head -1)
+    # Extract the top-level release id: the FIRST "id":N in the JSON (not nested author.id).
+    RID=$(grep -o '"id":[0-9]*' "$CREATE_FILE" | head -1 | cut -d: -f2)
 else
     RID=$(curl -s -H "$AUTH" "${API_ROOT}/repos/${REPO}/releases/tags/${TAG_NAME}" \
-        | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' | head -1)
+        | grep -o '"id":[0-9]*' | head -1 | cut -d: -f2)
 fi
 rm -f "$PAYLOAD_FILE"
 
