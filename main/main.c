@@ -3,7 +3,8 @@
  *
  * - Connects to the bed over BLE (NimBLE)
  * - Publishes status to MQTT and accepts commands over MQTT
- * - WiFi credentials / broker config baked in via Kconfig defaults
+ * - First boot (or after config erase) runs a captive-portal setup wizard
+ *   over an open SoftAP; credentials are stored in NVS, not compiled in.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,26 +24,34 @@
 
 #include "bedrest_protocol.h"
 #include "ble_bed.h"
+#include "config_store.h"
+#include "portal.h"
 
 static const char *TAG = "bedrest";
 
 #define WIFI_CONNECTED_BIT BIT0
+#define WIFI_GIVEUP_BIT BIT1
 
-/* ---- Configuration (set via Kconfig / sdkconfig) ---- */
-#define BED_LABEL CONFIG_BEDREST_BED_LABEL
-#define BED_MAC_STR CONFIG_BEDREST_BED_MAC
-#define WIFI_SSID CONFIG_BEDREST_WIFI_SSID
-#define WIFI_PASS CONFIG_BEDREST_WIFI_PASSWORD
-#define MQTT_URI CONFIG_BEDREST_MQTT_URI
+/* Number of failed STA connect attempts before falling back to the portal. */
+#define WIFI_MAX_RETRIES 5
 
 static EventGroupHandle_t s_wifi_events;
+static bedrest_config_t s_cfg;
+static int s_connect_failures;
 
-/* ---- WiFi ---- */
+/* ---- WiFi (STA) ---- */
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data) {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
-        ESP_LOGW(TAG, "WiFi disconnected, retrying");
+        if (++s_connect_failures >= WIFI_MAX_RETRIES) {
+            ESP_LOGW(TAG, "WiFi connect failed %d times; entering setup portal",
+                     s_connect_failures);
+            xEventGroupSetBits(s_wifi_events, WIFI_GIVEUP_BIT); /* give up */
+            return;
+        }
+        ESP_LOGW(TAG, "WiFi disconnected (attempt %d/%d), retrying",
+                 s_connect_failures, WIFI_MAX_RETRIES);
         esp_wifi_connect();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         xEventGroupSetBits(s_wifi_events, WIFI_CONNECTED_BIT);
@@ -51,7 +60,11 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
     }
 }
 
-static esp_err_t wifi_start(void) {
+/**
+ * Try to connect to the configured AP. Returns true on success; on failure
+ * the wifi driver is left stopped so the caller can switch to SoftAP mode.
+ */
+static bool wifi_start_sta(void) {
     s_wifi_events = xEventGroupCreate();
 
     ESP_ERROR_CHECK(esp_netif_init());
@@ -68,21 +81,28 @@ static esp_err_t wifi_start(void) {
         IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, &ie));
 
     wifi_config_t wc = {0};
-    strlcpy((char *)wc.sta.ssid, WIFI_SSID, sizeof(wc.sta.ssid));
-    strlcpy((char *)wc.sta.password, WIFI_PASS, sizeof(wc.sta.password));
+    strlcpy((char *)wc.sta.ssid, s_cfg.ssid, sizeof(wc.sta.ssid));
+    strlcpy((char *)wc.sta.password, s_cfg.pass, sizeof(wc.sta.password));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wc));
     ESP_ERROR_CHECK(esp_wifi_start());
 
-    ESP_LOGI(TAG, "Waiting for WiFi...");
-    EventBits_t bits = xEventGroupWaitBits(s_wifi_events, WIFI_CONNECTED_BIT,
+    ESP_LOGI(TAG, "Connecting to WiFi '%s'...", s_cfg.ssid);
+    EventBits_t bits = xEventGroupWaitBits(s_wifi_events,
+                                           WIFI_CONNECTED_BIT | WIFI_GIVEUP_BIT,
                                            pdFALSE, pdFALSE, portMAX_DELAY);
-    return (bits & WIFI_CONNECTED_BIT) ? ESP_OK : ESP_FAIL;
+    if (bits & WIFI_CONNECTED_BIT) {
+        return true;
+    }
+
+    /* Failed: stop the STA; the driver stays initialized so the portal can
+     * switch it to SoftAP mode without a deinit/init cycle. */
+    esp_wifi_stop();
+    return false;
 }
 
 /* ---- MQTT ---- */
 static esp_mqtt_client_handle_t s_mqtt;
-
 static void mqtt_publish_cmd_response(const char *cmd, bool success) {
     if (s_mqtt == NULL) {
         return;
@@ -91,33 +111,28 @@ static void mqtt_publish_cmd_response(const char *cmd, bool success) {
     int n = snprintf(resp, sizeof(resp),
                      "{\"cmd\":\"%s\",\"success\":%s}", cmd, success ? "true" : "false");
     char topic[64];
-    snprintf(topic, sizeof(topic), "bedrest/%s/cmd/response", BED_LABEL);
+    snprintf(topic, sizeof(topic), "bedrest/%s/cmd/response", s_cfg.label);
     esp_mqtt_client_publish(s_mqtt, topic, resp, n, 0, 0);
 }
-
 static void handle_command(const char *cmd_name, const char *arg_hex) {
     uint8_t packet[BEDREST_CMD_MAX_LEN];
     size_t len = 0;
-
     if (arg_hex && arg_hex[0]) {
         uint32_t value = (uint32_t)strtoul(arg_hex, NULL, 16);
         len = bedrest_encode_arg(cmd_name, value, packet, sizeof(packet));
     } else {
         len = bedrest_encode_fixed(cmd_name, packet, sizeof(packet));
     }
-
     if (len == 0) {
         ESP_LOGW(TAG, "Unknown/invalid command: %s %s", cmd_name, arg_hex ? arg_hex : "");
         mqtt_publish_cmd_response(cmd_name, false);
         return;
     }
-
     esp_err_t err = bedrest_ble_send(packet, len);
     ESP_LOGI(TAG, "Command %s (%u bytes) -> %s", cmd_name, (unsigned)len,
              esp_err_to_name(err));
     mqtt_publish_cmd_response(cmd_name, err == ESP_OK);
 }
-
 static void on_bed_status(const bedrest_status_t *st, void *ctx) {
     if (s_mqtt == NULL) {
         return;
@@ -128,10 +143,9 @@ static void on_bed_status(const bedrest_status_t *st, void *ctx) {
                      "\"head_massage\":%u,\"foot_massage\":%u}",
                      st->head_pos, st->foot_pos, st->head_massage, st->foot_massage);
     char topic[64];
-    snprintf(topic, sizeof(topic), "bedrest/%s/status", BED_LABEL);
+    snprintf(topic, sizeof(topic), "bedrest/%s/status", s_cfg.label);
     esp_mqtt_client_publish(s_mqtt, topic, buf, n, 0, 0);
 }
-
 static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
                                int32_t event_id, void *event_data) {
     esp_mqtt_event_handle_t ev = event_data;
@@ -141,11 +155,10 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
         s_mqtt = ev->client;
         {
             char topic[64];
-            snprintf(topic, sizeof(topic), "bedrest/%s/cmd", BED_LABEL);
+            snprintf(topic, sizeof(topic), "bedrest/%s/cmd", s_cfg.label);
             esp_mqtt_client_subscribe(s_mqtt, topic, 0);
         }
         break;
-
     case MQTT_EVENT_DATA: {
         /* Payload: {"cmd":"headup"} or {"cmd":"headposition","arg":"32"} */
         char data[128];
@@ -153,7 +166,6 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
                        ? ev->data_len : (int)sizeof(data) - 1;
         memcpy(data, ev->data, copy);
         data[copy] = '\0';
-
         cJSON *root = cJSON_Parse(data);
         if (root == NULL) {
             break;
@@ -167,23 +179,20 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
         cJSON_Delete(root);
         break;
     }
-
     case MQTT_EVENT_DISCONNECTED:
         s_mqtt = NULL;
         ESP_LOGW(TAG, "MQTT disconnected");
         break;
-
     default:
         break;
     }
 }
-
 static void mqtt_start(void) {
     esp_mqtt_client_config_t cfg = {0};
-    cfg.broker.address.uri = MQTT_URI;
-    if (strlen(CONFIG_BEDREST_MQTT_USER) > 0) {
-        cfg.credentials.username = CONFIG_BEDREST_MQTT_USER;
-        cfg.credentials.authentication.password = CONFIG_BEDREST_MQTT_PASSWORD;
+    cfg.broker.address.uri = s_cfg.mqtt_uri;
+    if (strlen(s_cfg.mqtt_user) > 0) {
+        cfg.credentials.username = s_cfg.mqtt_user;
+        cfg.credentials.authentication.password = s_cfg.mqtt_pass;
     }
     s_mqtt = esp_mqtt_client_init(&cfg);
     esp_mqtt_client_register_event(s_mqtt, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
@@ -192,19 +201,38 @@ static void mqtt_start(void) {
 
 /* ---- main ---- */
 void app_main(void) {
-    ESP_ERROR_CHECK(nvs_flash_init());
-    ESP_ERROR_CHECK(wifi_start());
-    mqtt_start();
+    ESP_ERROR_CHECK(bedrest_config_nvs_init());
 
-    uint8_t mac[6];
-    if (sscanf(BED_MAC_STR, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",
-               &mac[0], &mac[1], &mac[2], &mac[3], &mac[4], &mac[5]) != 6) {
-        ESP_LOGE(TAG, "Invalid bed MAC: '%s'", BED_MAC_STR);
+    if (!bedrest_config_load(&s_cfg)) {
+        ESP_LOGW(TAG, "No valid configuration stored; starting setup portal");
+        ESP_ERROR_CHECK(esp_netif_init());
+        ESP_ERROR_CHECK(esp_event_loop_create_default());
+        wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+        ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+        ESP_ERROR_CHECK(bedrest_portal_start());
+        return; /* portal task reboots us after save */
+    }
+
+    ESP_LOGI(TAG, "Loaded config: ssid='%s' mqtt='%s' bed=%s label='%s'",
+             s_cfg.ssid, s_cfg.mqtt_uri, s_cfg.bed_mac, s_cfg.label);
+
+    if (!wifi_start_sta()) {
+        ESP_LOGW(TAG, "Falling back to setup portal");
+        /* bedrest_portal_start() creates the AP netif and switches to AP mode. */
+        ESP_ERROR_CHECK(bedrest_portal_start());
         return;
     }
 
-    ESP_ERROR_CHECK(bedrest_ble_start(mac, BED_LABEL, on_bed_status, NULL));
+    mqtt_start();
+
+    uint8_t mac[6];
+    if (!bedrest_config_mac_bytes(&s_cfg, mac)) {
+        ESP_LOGE(TAG, "Invalid bed MAC: '%s'", s_cfg.bed_mac);
+        return;
+    }
+
+    ESP_ERROR_CHECK(bedrest_ble_start(mac, s_cfg.label, on_bed_status, NULL));
 
     ESP_LOGI(TAG, "BedREST %s (%s) up for bed '%s'",
-             BEDREST_FIRMWARE_VERSION, BEDREST_GIT_COMMIT, BED_LABEL);
+             BEDREST_FIRMWARE_VERSION, BEDREST_GIT_COMMIT, s_cfg.label);
 }

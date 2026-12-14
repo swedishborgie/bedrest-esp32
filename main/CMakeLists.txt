@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "main.c" "ble_bed.c"
+    SRCS "main.c" "ble_bed.c" "config_store.c" "portal.c"
     INCLUDE_DIRS "."
     PRIV_REQUIRES
         nvs_flash
@@ -9,5 +9,6 @@ idf_component_register(
         mqtt
         json
         bt
+        esp_http_server
         bedrest_protocol
 )

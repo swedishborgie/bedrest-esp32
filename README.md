@@ -16,7 +16,8 @@ BOOT to enter DFU if needed).
 - **MQTT**: Publishes bed status to `bedrest/<label>/status` and accepts
   commands on `bedrest/<label>/cmd`. Responds on
   `bedrest/<label>/cmd/response`.
-- **WiFi**: STA mode, credentials baked in via Kconfig (only two devices).
+- **WiFi**: STA mode. Credentials are configured at runtime via a captive
+  portal (see below) and stored in NVS — nothing sensitive is compiled in.
 
 ## MQTT Topics
 
@@ -38,6 +39,26 @@ All commands from the original bedrest are supported:
 **Parameterized** (hex argument): `headposition` (0–64), `footposition`
 (0–64), `headmassage` (0–A), `footmassage` (0–A), `lightbrightness` (0–7C),
 `lighttimer` (0–FFFF), `fullbodymassage` (41–44).
+
+## Setup (captive portal)
+
+On first boot — or after `make erase-flash` — the device has no stored
+configuration, so it starts an open setup access point:
+
+1. Join the WiFi network **`bedrest-setup-xxxxxx`** (open, no password;
+   the suffix comes from the device MAC).
+2. Your phone/tablet should pop up a "sign in to network" prompt
+   automatically (the device hijacks DNS). If not, browse to
+   <http://192.168.4.1/>.
+3. Fill in the form: WiFi network (scanned list or manual), WiFi password,
+   MQTT broker URI/credentials, bed MAC address, and bed label.
+4. Tap **Save & reboot**. The setup AP is torn down and the device connects
+   to your network, then to the MQTT broker and the bed over BLE.
+
+If the saved WiFi credentials turn out to be wrong (5 failed connect
+attempts), the device falls back to the setup portal again automatically.
+
+To re-run setup later: `make erase-flash` (or flash fresh firmware).
 
 ## Building
 

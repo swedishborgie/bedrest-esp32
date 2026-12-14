@@ -1,0 +1,115 @@
+#include "config_store.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "esp_log.h"
+#include "nvs_flash.h"
+#include "nvs.h"
+
+static const char *TAG = "config";
+
+#define NVS_NS "bedrest"
+
+static esp_err_t get_str(nvs_handle_t h, const char *key, char *dst, size_t len) {
+    size_t required = len;
+    esp_err_t err = nvs_get_str(h, key, dst, &required);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        dst[0] = '\0';
+        return ESP_OK; /* treat missing as empty */
+    }
+    return err;
+}
+
+static esp_err_t put_str(nvs_handle_t h, const char *key, const char *val) {
+    if (val == NULL || val[0] == '\0') {
+        return nvs_erase_key(h, key);
+    }
+    return nvs_set_str(h, key, val);
+}
+
+esp_err_t bedrest_config_nvs_init(void) {
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        err = nvs_flash_init();
+    }
+    return err;
+}
+
+bool bedrest_config_load(bedrest_config_t *cfg) {
+    memset(cfg, 0, sizeof(*cfg));
+
+    /* Factory fallbacks from Kconfig (may be empty strings). */
+    strlcpy(cfg->mqtt_uri, CONFIG_BEDREST_MQTT_URI, sizeof(cfg->mqtt_uri));
+    strlcpy(cfg->label, CONFIG_BEDREST_BED_LABEL, sizeof(cfg->label));
+
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NS, NVS_READONLY, &h);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "nvs_open failed: %s", esp_err_to_name(err));
+        /* Still validate the Kconfig fallback. */
+        goto validate;
+    }
+
+    get_str(h, "ssid", cfg->ssid, sizeof(cfg->ssid));
+    get_str(h, "pass", cfg->pass, sizeof(cfg->pass));
+    get_str(h, "mqtt_uri", cfg->mqtt_uri, sizeof(cfg->mqtt_uri));
+    get_str(h, "mqtt_user", cfg->mqtt_user, sizeof(cfg->mqtt_user));
+    get_str(h, "mqtt_pass", cfg->mqtt_pass, sizeof(cfg->mqtt_pass));
+    get_str(h, "bed_mac", cfg->bed_mac, sizeof(cfg->bed_mac));
+    get_str(h, "label", cfg->label, sizeof(cfg->label));
+    nvs_close(h);
+
+validate:
+    if (cfg->ssid[0] == '\0') {
+        return false;
+    }
+    if (cfg->mqtt_uri[0] == '\0') {
+        return false;
+    }
+    uint8_t mac[6];
+    if (!bedrest_config_mac_bytes(cfg, mac)) {
+        return false;
+    }
+    return true;
+}
+
+esp_err_t bedrest_config_save(const bedrest_config_t *cfg) {
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = put_str(h, "ssid", cfg->ssid);
+    if (err == ESP_OK) err = put_str(h, "pass", cfg->pass);
+    if (err == ESP_OK) err = put_str(h, "mqtt_uri", cfg->mqtt_uri);
+    if (err == ESP_OK) err = put_str(h, "mqtt_user", cfg->mqtt_user);
+    if (err == ESP_OK) err = put_str(h, "mqtt_pass", cfg->mqtt_pass);
+    if (err == ESP_OK) err = put_str(h, "bed_mac", cfg->bed_mac);
+    if (err == ESP_OK) err = put_str(h, "label", cfg->label);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
+esp_err_t bedrest_config_erase(void) {
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return err;
+    }
+    nvs_erase_all(h);
+    err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
+bool bedrest_config_mac_bytes(const bedrest_config_t *cfg, uint8_t mac[6]) {
+    if (sscanf(cfg->bed_mac, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",
+               &mac[0], &mac[1], &mac[2], &mac[3], &mac[4], &mac[5]) != 6) {
+        return false;
+    }
+    return true;
+}

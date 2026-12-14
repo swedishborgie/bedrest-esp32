@@ -1,31 +1,16 @@
 menu "BedREST Configuration"
 
+    comment "Factory defaults only."
+    comment "Live configuration is set at runtime via the captive portal"
+    comment "(SoftAP 'bedrest-setup-xxxx') and stored in NVS. Do not put"
+    comment "secrets here: they end up compiled into the firmware image."
+
     config BEDREST_BED_LABEL
-        string "Bed label used in MQTT topics and commands"
+        string "Default bed label (used until the portal saves one)"
         default "bed1"
 
-    config BEDREST_BED_MAC
-        string "MAC address of the bed (AA:BB:CC:DD:EE:FF)"
-        default ""
-
-    config BEDREST_WIFI_SSID
-        string "WiFi SSID"
-        default ""
-
-    config BEDREST_WIFI_PASSWORD
-        string "WiFi password"
-        default ""
-
     config BEDREST_MQTT_URI
-        string "MQTT broker URI (mqtt://host:port)"
-        default "mqtt://mqtt.go.lan:1883"
-
-    config BEDREST_MQTT_USER
-        string "MQTT username (leave empty for anonymous)"
-        default ""
-
-    config BEDREST_MQTT_PASSWORD
-        string "MQTT password"
+        string "Default MQTT broker URI (mqtt://host:port)"
         default ""
 
 endmenu
