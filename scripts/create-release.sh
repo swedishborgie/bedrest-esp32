@@ -21,6 +21,16 @@ echo "GITHUB_SERVER_URL=${GITHUB_SERVER_URL:-<unset>}"
 echo "GITHUB_REPOSITORY=${GITHUB_REPOSITORY:-<unset>}"
 echo "GITHUB_REF=${GITHUB_REF:-<unset>}"
 
+# The repo owner/name may be masked in GITHUB_REPOSITORY. Try to extract
+# from git remote URL instead (more reliable in act runners).
+REAL_REPO=$(git config --get remote.origin.url 2>/dev/null | sed -n 's|.*[:/]\([^/]*/[^/]*\)\.git$|\1|p')
+if [ -z "$REAL_REPO" ]; then
+    # Fallback: hardcode (we know the repo)
+    REAL_REPO="swedishborgie/bedrest-esp32"
+fi
+echo "Using repo: ${REAL_REPO}"
+REPO="$REAL_REPO"
+
 # Determine a working API root. GITHUB_SERVER_URL inside act may be the
 # in-cluster service URL; probe candidates and pick the first that answers.
 API_ROOT=""
