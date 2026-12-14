@@ -37,15 +37,23 @@ for candidate in "$GITHUB_SERVER_URL" "https://git.michaelpowers.net"; do
     echo "Probe ${candidate}/api/v1/version -> HTTP $code"
     if [ "$code" = "200" ]; then
         # Now try repo endpoint with auth
-        RESP_FILE=$(mktemp)
-        code=$(curl -s -o "$RESP_FILE" -w '%{http_code}' \
+        # Isolate the failure: unauthenticated repo fetch, token validity,
+        # and response headers (who is generating errors?).
+        code=$(curl -s -o /dev/null -w '%{http_code}' \
+            "${candidate}/api/v1/repos/${REPO}" || true)
+        echo "Probe unauthenticated repos -> HTTP $code"
+        code=$(curl -s -o /dev/null -w '%{http_code}' \
+            -H "Authorization: token ${TOKEN}" \
+            "${candidate}/api/v1/user" || true)
+        echo "Probe authenticated whoami (/user) -> HTTP $code"
+        echo "--- response headers for repos probe ---"
+        curl -s -D - -o /dev/null \
+            -H "Authorization: token ${TOKEN}" \
+            "${candidate}/api/v1/repos/${REPO}" | sed 's/^/  /' || true
+        code=$(curl -s -o /dev/null -w '%{http_code}' \
             -H "Authorization: token ${TOKEN}" \
             "${candidate}/api/v1/repos/${REPO}" || true)
-        echo "Probe ${candidate}/api/v1/repos/${REPO} -> HTTP $code"
-        if [ "$code" != "200" ]; then
-            echo "Response: $(head -c 500 "$RESP_FILE")"
-        fi
-        rm -f "$RESP_FILE"
+        echo "Probe authenticated repos -> HTTP $code"
         if [ "$code" = "200" ]; then
             API_ROOT="${candidate}/api/v1"
             break
