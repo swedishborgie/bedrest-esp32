@@ -1,0 +1,38 @@
+/**
+ * MQTT service: topics, client lifecycle, command dispatch and state
+ * publication for BedREST.
+ *
+ * Owns the esp-mqtt client handle, all `bedrest/<label>/...` topic buffers,
+ * retained-state publishing helpers, the command JSON handler (including OTA
+ * command routing and motion latching), the OTA progress sensors, the motion
+ * watchdog wiring and the Home Assistant discovery announcement.
+ *
+ * main.c keeps only boot orchestration (config load, WiFi STA retry/portal
+ * fallback, BLE start) plus the BLE callbacks, which forward here.
+ */
+#pragma once
+
+#include <stdbool.h>
+#include "ble_bed.h"
+
+/** Initialize topic buffers from `label` and connect to the broker configured
+ *  in `mqtt_uri`/`mqtt_user`/`mqtt_pass`. Also starts the motion watchdog.
+ *  Returns false if topic construction or client init failed (caller must not
+ *  start BLE-dependent publishing). */
+bool mqtt_service_start(const char *label, const char *mqtt_uri,
+                        const char *mqtt_user, const char *mqtt_pass);
+
+/** Publish the bed's reported positions/massage levels: per-attribute
+ *  retained topics plus the combined JSON status blob, then run the motion
+ *  position-limit auto-stop (see motion_control). Use as the ble_bed status
+ *  callback. */
+void mqtt_publish_bed_status(const bedrest_status_t *st);
+
+/** Publish online/offline on the availability topic (retained). Used by the
+ *  BLE link callback and on MQTT connect. */
+void mqtt_publish_availability(bool online);
+
+/** Publish a command ack/error on cmd/response, serialized with cJSON so
+ *  attacker-controlled strings can't break out of the JSON. Returns false if
+ *  the response could not be published (e.e. MQTT not connected). */
+bool mqtt_publish_cmd_response(const char *cmd, bool ok, const char *error);
