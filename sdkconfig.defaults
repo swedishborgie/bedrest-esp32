@@ -17,6 +17,12 @@ CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 
+# OTA safety net: a freshly written image boots in PENDING_VERIFY state and
+# the bootloader rolls back to the previous slot if we crash-loop before
+# app_main marks it valid (see main.c). Without this, a bad OTA image would
+# need USB re-flashing to recover.
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
 # Bluetooth: NimBLE. Central role connects to the bed; peripheral role stays
 # enabled because IDF gates ble_svc_gatt_init()/GAP service behind it (we never
 # advertise or accept connections, so it is inert).

@@ -22,6 +22,7 @@
 #include "esp_netif.h"
 #include "esp_wifi.h"
 #include "nvs_flash.h"
+#include "esp_ota_ops.h"
 
 #include "bedrest_protocol.h"
 #include "ble_bed.h"
@@ -140,6 +141,20 @@ static void on_bed_link(bool connected, void *ctx) {
 /* ---- main ---- */
 void app_main(void) {
     ESP_ERROR_CHECK(bedrest_config_nvs_init());
+
+    /* Commit the running OTA image. After esp_https_ota() writes a new slot
+     * it stays PENDING_VERIFY; if we crash-loop before reaching this point,
+     * the bootloader rolls back to the previous slot (CONFIG_BOOTLOADER_APP-
+     * ROLLBACK_ENABLE). Marking valid as the first thing app_main does means
+     * rollback only triggers on boot-level failures — a later MQTT/BLE outage
+     * is recoverable in place, not something that should wipe the update. */
+    esp_err_t rollback_err = esp_ota_mark_app_valid_cancel_rollback();
+    if (rollback_err != ESP_OK && rollback_err != ESP_ERR_NOT_FOUND) {
+        /* ESP_ERR_NOT_FOUND: first boot of a factory/USB-flashed image with
+         * no OTA sequence in progress — nothing to commit, not an error. */
+        ESP_LOGW(TAG, "Could not commit OTA image: %s",
+                 esp_err_to_name(rollback_err));
+    }
 
     if (!bedrest_config_load(&s_cfg)) {
         ESP_LOGW(TAG, "No valid configuration stored; starting setup portal");
