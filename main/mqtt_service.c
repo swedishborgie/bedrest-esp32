@@ -674,6 +674,9 @@ bool mqtt_service_start(const char *label, const char *mqtt_uri,
 
     esp_mqtt_client_config_t cfg = {0};
     cfg.broker.address.uri = mqtt_uri;
+    /* Broker URI without an explicit port (mqtt://host) is valid: the MQTT
+     * client falls back to the transport default port (1883 for tcp, 8883
+     * for tls) — see esp_mqtt_client_set_uri()/esp_transport defaults. */
     if (mqtt_user != NULL && strlen(mqtt_user) > 0) {
         cfg.credentials.username = mqtt_user;
         cfg.credentials.authentication.password = mqtt_pass;

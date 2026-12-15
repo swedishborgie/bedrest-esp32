@@ -32,7 +32,16 @@ static esp_err_t get_str(nvs_handle_t h, const char *key, char *dst, size_t len)
 
 static esp_err_t put_str(nvs_handle_t h, const char *key, const char *val) {
     if (val == NULL || val[0] == '\0') {
-        return nvs_erase_key(h, key);
+        esp_err_t err = nvs_erase_key(h, key);
+        /* Erasing a key that was never stored (fresh device, or optional
+         * field left empty) is not an error — the desired end state is
+         * "key absent", which already holds. Without this, the first save
+         * with any empty optional field fails with ESP_ERR_NVS_NOT_FOUND
+         * (0x1102 = 4354) and the portal can never provision. */
+        if (err == ESP_ERR_NVS_NOT_FOUND) {
+            return ESP_OK;
+        }
+        return err;
     }
     return nvs_set_str(h, key, val);
 }
