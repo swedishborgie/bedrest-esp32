@@ -10,12 +10,15 @@
 #include "ota_update.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "esp_log.h"
 #include "esp_app_desc.h"
 #include "esp_http_client.h"
 #include "esp_https_ota.h"
+#include "esp_crt_bundle.h"
+#include "gitea_ca.h"
 #include "cJSON.h"
 #include "ota_update_version.h"
 
@@ -37,14 +40,25 @@ static const char *TAG = "ota";
 
 /* URL buffers: base + the longest path suffix we build. Derived from the
  * literals so a suffix change can't silently outgrow the buffer. */
-#define OTA_URL_LATEST_SUFFIX "/releases/latest"
+/* ota_url_base is the SERVER ROOT (e.g. https://git.example.net), not the
+ * repo path: owner/repo are baked in below. The check uses the Gitea REST
+ * API, because the web route <root>/<repo>/releases/latest 404s on direct
+ * hits (verified on hardware). Download URLs stay on the web routes — they
+ * redirect to attachment storage and carry their own access path. */
+#define OTA_OWNER_REPO "swedishborgie/bedrest-esp32"
+#define OTA_API_REPO_PATH "/api/v1/repos/" OTA_OWNER_REPO
+#define OTA_URL_LATEST_SUFFIX OTA_API_REPO_PATH "/releases/latest"
 #define OTA_URL_DOWNLOAD_PREFIX "/releases/download/"
 #define OTA_ASSET_NAME "bedrest-esp32.bin"
 #define OTA_URL_BUF_LEN \
-    (OTA_BASE_URL_MAX + sizeof(OTA_URL_DOWNLOAD_PREFIX) - 1 + \
+    (OTA_BASE_URL_MAX + sizeof(OTA_API_REPO_PATH) - 1 + \
+     sizeof("/releases/latest") + sizeof(OTA_URL_DOWNLOAD_PREFIX) - 1 + \
      OTA_TAG_MAX_LEN + sizeof("/") + sizeof(OTA_ASSET_NAME))
 /* Gitea API responses for /releases/latest are small JSON documents. */
-#define OTA_API_BUF_SIZE 1024
+/* The releases/latest JSON carries the full release body; Gitea's v0.4.0
+ * payload alone is >1 KB, so 1024 truncated mid-document and cJSON_Parse
+ * failed on hardware. 4 KB leaves room for larger notes. */
+#define OTA_API_BUF_SIZE 4096
 
 static struct {
     char base_url[OTA_BASE_URL_MAX];
@@ -61,9 +75,14 @@ esp_err_t bedrest_ota_init(const char *base_url, const char *token) {
             s_ota.base_url[--n] = '\0';
         }
     }
+    /* NOTE: a NULL token keeps the previous one (portal round-trips the
+     * masked "********" placeholder back to us); an empty string clears it. */
     if (token != NULL) {
         strlcpy(s_ota.token, token, sizeof(s_ota.token));
     }
+    ESP_LOGI(TAG, "OTA init: base='%s' token=%s",
+             s_ota.base_url[0] ? s_ota.base_url : "(unset)",
+             s_ota.token[0] ? "set" : "EMPTY");
     return ESP_OK;
 }
 
@@ -112,7 +131,13 @@ static esp_err_t ota_https_client_init_cb(esp_http_client_handle_t client) {
 static esp_err_t ota_http_get(char *buf, size_t buf_size, const char *url) {
     esp_http_client_config_t cfg = {0};
     cfg.url = url;
-    cfg.timeout_ms = 15000;
+    /* Verify against the embedded Gitea chain (see gitea_ca.h). The repo is
+     * internal-only, so the device authenticates with its bearer token; the
+     * cert pin keeps TLS honest without depending on bundle freshness. */
+    cfg.cert_pem = GITEA_CA_PEM;
+    /* Bundle-free TLS handshakes are fast, but keep headroom for DNS and
+     * slow links; the old 15 s default timed out mid-handshake in testing. */
+    cfg.timeout_ms = 30000;
 
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (client == NULL) {
@@ -122,6 +147,9 @@ static esp_err_t ota_http_get(char *buf, size_t buf_size, const char *url) {
         char auth_hdr[OTA_TOKEN_MAX + 16];
         snprintf(auth_hdr, sizeof(auth_hdr), "Bearer %s", s_ota.token);
         esp_http_client_set_header(client, "Authorization", auth_hdr);
+    } else {
+        ESP_LOGW(TAG, "GET %s: no OTA token configured (repo may be private)",
+                 url);
     }
 
     esp_err_t err = esp_http_client_open(client, 0);
@@ -130,7 +158,66 @@ static esp_err_t ota_http_get(char *buf, size_t buf_size, const char *url) {
         esp_http_client_cleanup(client);
         return ESP_FAIL;
     }
-    int status = esp_http_client_fetch_headers(client);
+    int hdr_ret = esp_http_client_fetch_headers(client);
+    /* fetch_headers returns the body length on success or a negative
+     * esp_err_t on failure; the HTTP status comes from get_status_code().
+     * (Older code compared its return against 200, which can never match.) */
+    if (hdr_ret < 0) {
+        ESP_LOGW(TAG, "GET %s -> fetch failed: %s", url,
+                 esp_err_to_name(hdr_ret));
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        return ESP_FAIL;
+    }
+    /* Redirect handling: open()/fetch_headers() do NOT follow redirects by
+     * themselves — only esp_http_client_perform() loops. Observed on
+     * hardware: Gitea's 308 (API -> login page for anonymous reads) surfaced
+     * as a confusing "HTTP 404" from the redirect target. Drive the state
+     * machine manually so we can re-apply the bearer token after each hop
+     * (set_url keeps custom headers, but be explicit) and stop at the first
+     * non-redirect response. */
+    int status;
+    char drain[64];
+    for (int redirects = 0;; redirects++) {
+        /* Record this response's status before anything clears it. */
+        status = esp_http_client_get_status_code(client);
+        if (status < 300 || status >= 400) {
+            break; /* final response: accept or report below */
+        }
+        if (redirects >= 5) {
+            ESP_LOGW(TAG, "GET %s -> too many redirects", url);
+            esp_http_client_cleanup(client);
+            return ESP_FAIL;
+        }
+        /* Drain whatever body belongs to this response so the parser is in
+         * a defined state before the next request. */
+        while (esp_http_client_read(client, drain, sizeof(drain)) > 0) {
+        }
+        esp_http_client_close(client);
+        if (esp_http_client_set_redirection(client) != ESP_OK) {
+            ESP_LOGW(TAG, "GET %s -> redirect without Location", url);
+            esp_http_client_cleanup(client);
+            return ESP_FAIL;
+        }
+        /* Re-arm the token: some servers strip/rotate auth on cross-hop. */
+        if (s_ota.token[0] != '\0') {
+            char auth_hdr[OTA_TOKEN_MAX + 16];
+            snprintf(auth_hdr, sizeof(auth_hdr), "Bearer %s", s_ota.token);
+            esp_http_client_set_header(client, "Authorization", auth_hdr);
+        }
+        if (esp_http_client_open(client, 0) != ESP_OK) {
+            ESP_LOGW(TAG, "GET %s -> redirect open failed", url);
+            esp_http_client_cleanup(client);
+            return ESP_FAIL;
+        }
+        hdr_ret = esp_http_client_fetch_headers(client);
+        if (hdr_ret < 0) {
+            ESP_LOGW(TAG, "GET %s -> fetch failed: %s", url,
+                     esp_err_to_name(hdr_ret));
+            esp_http_client_cleanup(client);
+            return ESP_FAIL;
+        }
+    }
     if (status != 200) {
         ESP_LOGW(TAG, "GET %s -> HTTP %d", url, status);
         esp_http_client_close(client);
@@ -138,9 +225,18 @@ static esp_err_t ota_http_get(char *buf, size_t buf_size, const char *url) {
         return ESP_FAIL;
     }
     int n = esp_http_client_read_response(client, buf, (int)buf_size - 1);
+    /* A body that fills the buffer exactly would leave buf unterminated; if
+     * we hit the cap, try one more read to see whether the document ended
+     * or we truncated it (truncated JSON must fail parse loudly). */
+    bool maybe_truncated = (n == (int)buf_size - 1);
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
     if (n <= 0) {
+        return ESP_FAIL;
+    }
+    if (maybe_truncated && n >= (int)buf_size - 1) {
+        /* read_response already stopped at the cap; treat as truncation. */
+        ESP_LOGW(TAG, "Response exceeded %d bytes; refusing to parse", n);
         return ESP_FAIL;
     }
     buf[n] = '\0';
@@ -178,15 +274,23 @@ bedrest_ota_check_result_t bedrest_ota_check(char *latest, size_t out_size) {
     if (!ota_url(url, sizeof(url), OTA_URL_LATEST_SUFFIX)) {
         return BEDREST_OTA_UPDATE_ERROR;
     }
-    char body[OTA_API_BUF_SIZE];
-    if (ota_http_get(body, sizeof(body), url) != ESP_OK) {
+    /* Heap, not stack: this runs on the MQTT event task whose default stack
+     * is a few KB (a 4 KB body buffer overflowed it on hardware). */
+    char *body = malloc(OTA_API_BUF_SIZE);
+    if (body == NULL) {
+        return BEDREST_OTA_UPDATE_ERROR;
+    }
+    if (ota_http_get(body, OTA_API_BUF_SIZE, url) != ESP_OK) {
+        free(body);
         return BEDREST_OTA_UPDATE_ERROR;
     }
     char tag[OTA_TAG_MAX_LEN];
     if (!ota_parse_latest_tag(body, tag, sizeof(tag))) {
         ESP_LOGW(TAG, "Could not parse tag_name from releases API response");
+        free(body);
         return BEDREST_OTA_UPDATE_ERROR;
     }
+    free(body);
     strlcpy(latest, tag, out_size);
     int cmp = bedrest_ota_compare_versions(
         bedrest_ota_current_version(), latest);
@@ -208,14 +312,22 @@ esp_err_t bedrest_ota_install(void (*on_progress)(size_t, size_t, void *),
     if (!ota_url(url, sizeof(url), OTA_URL_LATEST_SUFFIX)) {
         return ESP_ERR_INVALID_SIZE;
     }
-    char body[OTA_API_BUF_SIZE];
-    if (ota_http_get(body, sizeof(body), url) != ESP_OK) {
+    /* Heap for the same reason as in bedrest_ota_check(): install can run
+     * on a task with a modest stack. */
+    char *body = malloc(OTA_API_BUF_SIZE);
+    if (body == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (ota_http_get(body, OTA_API_BUF_SIZE, url) != ESP_OK) {
+        free(body);
         return ESP_FAIL;
     }
     char tag[OTA_TAG_MAX_LEN];
     if (!ota_parse_latest_tag(body, tag, sizeof(tag))) {
+        free(body);
         return ESP_FAIL;
     }
+    free(body);
 
     /* Download URL: <base><download prefix><tag>/<asset> — the same asset
      * name CI attaches in scripts/create-release.sh. */
@@ -233,7 +345,10 @@ esp_err_t bedrest_ota_install(void (*on_progress)(size_t, size_t, void *),
 
     esp_http_client_config_t http_cfg = {0};
     http_cfg.url = url;
-    http_cfg.timeout_ms = 30000;
+    http_cfg.timeout_ms = 60000;
+    /* Same embedded chain as the API queries (see ota_http_get). */
+    http_cfg.cert_pem = GITEA_CA_PEM;
+    http_cfg.max_redirection_count = 5;
 
     esp_https_ota_config_t ota_cfg = {0};
     ota_cfg.http_config = &http_cfg;

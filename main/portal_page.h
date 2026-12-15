@@ -38,7 +38,7 @@ static const char PORTAL_HTML_PAGE[] =
 "https://git.example/api/v1/repos/OWNER/REPO — the device appends "
 "/releases/latest and /releases/download/&lt;tag&gt;/bedrest-esp32.bin itself. "
 "Leave blank to disable firmware updates.</p>"
-"<label>Firmware update base URL<input name='ota_url_base' maxlength='159' placeholder='https://git.example/api/v1/repos/OWNER/REPO'></label>"
+"<label>Firmware update server URL<input name='ota_url_base' maxlength='159' placeholder='https://git.example (server root, no repo path)'></label>"
 "<label>Firmware update token (optional)<input name='ota_token' type='password' maxlength='63' placeholder='read-only PAT for private repos'></label>"
 "<button type='submit'>Save configuration</button>"
 "</form>"
