@@ -145,17 +145,37 @@ static void start_scan(void) {
     }
 }
 
-/** Subscribe for notifications on the bed characteristic. NimBLE's public
- *  register-for-notification writes CCCD (01,00) = notify-only; the bed may
- *  emit indications instead (README says "indicate"), in which case no
- *  status frames would ever arrive. */
-static void subscribe_to_bed(uint16_t conn_handle, uint16_t val_handle) {
-    int rc = ble_gattc_register_for_notification(conn_handle, val_handle);
-    if (rc != 0) {
-        ESP_LOGW(TAG, "Notification registration failed (%d)", rc);
+/** Subscribe for status frames on the bed characteristic, matching what the
+ *  characteristic actually advertises. The bed's characteristic has props
+ *  INDICATE|WRITE (0x28) — NOT notify — so a notify-only CCCD write leaves
+ *  the bed silent and no position/massage updates ever reach MQTT. Write
+ *  both bits when both are advertised; indications need an ATT confirmation
+ *  from us, which NimBLE sends automatically once registered. */
+static void subscribe_to_bed(uint16_t conn_handle, uint16_t val_handle,
+                             uint8_t props) {
+    bool want_notify = (props & BLE_GATT_CHR_PROP_NOTIFY) != 0;
+    bool want_indicate = (props & BLE_GATT_CHR_PROP_INDICATE) != 0;
+    if (!want_notify && !want_indicate) {
+        ESP_LOGW(TAG, "Characteristic advertises neither notify nor indicate;"
+                 " not subscribing");
         return;
     }
-    ESP_LOGI(TAG, "Registered for bed notifications");
+    /* NimBLE has one CCCD write per registration call; do both only when the
+     * characteristic advertises both (not our bed's case). */
+    if (want_notify) {
+        int rc = ble_gattc_register_for_notification(conn_handle, val_handle);
+        if (rc != 0) {
+            ESP_LOGW(TAG, "Notify registration failed (%d)", rc);
+        }
+    }
+    if (want_indicate) {
+        int rc = ble_gattc_register_for_indication(conn_handle, val_handle);
+        if (rc != 0) {
+            ESP_LOGW(TAG, "Indicate registration failed (%d)", rc);
+        }
+    }
+    ESP_LOGI(TAG, "Subscribed to bed status frames (notify=%d indicate=%d)",
+             want_notify, want_indicate);
 }
 
 /** Characteristic discovery callback. */
@@ -185,7 +205,7 @@ static int char_disc_cb(uint16_t conn_handle, const struct ble_gatt_error *error
      * property says Write is supported, and fall back to no-rsp only for
      * write-no-rsp-only characteristics. */
     s_bed.char_write_rsp = (chr->properties & BLE_GATT_CHR_PROP_WRITE) != 0;
-    subscribe_to_bed(conn_handle, chr->val_handle);
+    subscribe_to_bed(conn_handle, chr->val_handle, chr->properties);
     return 1; /* Stop discovery. */
 }
 
