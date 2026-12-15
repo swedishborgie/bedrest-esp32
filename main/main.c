@@ -227,8 +227,15 @@ void app_main(void) {
         return;
     }
 
-    ESP_ERROR_CHECK(bedrest_ble_start(mac, s_cfg.label, on_bed_status, NULL,
-                                      on_bed_link));
+    /* A BLE fault (e.g. controller sync failure) must not brick the whole
+     * device into a reboot loop: log it and keep MQTT/HA running so the rest
+     * of the system still works and the failure is visible in logs. */
+    esp_err_t ble_rc = bedrest_ble_start(mac, s_cfg.label, on_bed_status,
+                                         NULL, on_bed_link);
+    if (ble_rc != ESP_OK) {
+        ESP_LOGE(TAG, "BLE failed to start (%s); continuing without bed link",
+                 esp_err_to_name(ble_rc));
+    }
 
     ESP_LOGI(TAG, "BedREST %s (%s) up for bed '%s'",
              BEDREST_FIRMWARE_VERSION, BEDREST_GIT_COMMIT, s_cfg.label);
