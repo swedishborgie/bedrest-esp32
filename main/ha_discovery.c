@@ -48,6 +48,9 @@ size_t ha_discovery_config(char *out, size_t out_size,
     } else if (ok && strcmp(e->component, "button") == 0) {
         /* Command payload: the object id doubles as the bed command name.
          * Built with cJSON so it can never contain unescaped quotes. */
+        /* The button platform's payload key is payload_press (abbrev
+         * pl_prs); an unknown key like pl_cmd is dropped and HA falls back
+         * to its default "PRESS" payload, which the firmware rejects. */
         cJSON *payload = cJSON_CreateObject();
         ok = payload != NULL;
         if (ok) {
@@ -59,7 +62,7 @@ size_t ha_discovery_config(char *out, size_t out_size,
         char *payload_str = ok ? cJSON_PrintUnformatted(payload) : NULL;
         if (payload_str != NULL) {
             ok = cJSON_AddStringToObject(root, "cmd_t", "~/cmd") &&
-                 cJSON_AddStringToObject(root, "pl_cmd", payload_str);
+                 cJSON_AddStringToObject(root, "pl_prs", payload_str);
             free(payload_str);
         } else {
             ok = false;

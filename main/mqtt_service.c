@@ -287,15 +287,44 @@ static void motion_watchdog_stopped(const char *reason) {
 
 /* ---- command dispatch ---- */
 
+/** True if `name` is exactly one of our fixed or parameterized commands. */
+static bool bedrest_is_known_command(const char *name) {
+    size_t argc = bedrest_arg_cmd_count();
+    for (size_t i = 0; i < argc; i++) {
+        if (strcmp(bedrest_arg_cmd_at(i)->name, name) == 0) {
+            return true;
+        }
+    }
+    /* Fixed commands: encode_fixed() returns 0 for unknown names. Any
+     * scratch buffer >= the longest fixed command works; use CMD_MAX_LEN. */
+    uint8_t scratch[CMD_MAX_LEN];
+    return bedrest_encode_fixed(name, scratch, sizeof(scratch)) > 0;
+}
+
 /**
  * Handle one command message. JSON schema:
  *   {"cmd":"flat"}                          fixed command
  *   {"cmd":"headposition","value":50}      decimal parameterized command
  *   {"cmd":"headup","timeout_ms":3000}     momentary motion with auto-stop
+ *
+ * Also accepts the bare command name as payload (HA entities configured
+ * without a payload template send exactly that). The raw payload is logged
+ * on rejection so a bad publisher is diagnosable from serial.
  */
-static void handle_command_json(const char *json) {
+static void handle_command_json(char *json) {
     cJSON *root = cJSON_Parse(json);
+    if (root == NULL && bedrest_is_known_command(json)) {
+        /* Bare command name: rewrite the buffer in place to the JSON form
+         * the parser expects. Safe: `name` just matched a table entry, and
+         * all table names are short alphanumeric identifiers. */
+        char wrapped[32 + sizeof("{\"cmd\":\"\"}")];
+        snprintf(wrapped, sizeof(wrapped), "{\"cmd\":\"%s\"}", json);
+        strlcpy(json, wrapped, CMD_MAX_LEN);
+        root = cJSON_Parse(json);
+    }
     if (root == NULL) {
+        /* Log the pre-rewrite buffer for a truthful rejection message. */
+        ESP_LOGW(TAG, "Rejected command payload: '%s'", json);
         mqtt_publish_cmd_response("?", false, "invalid json");
         return;
     }
