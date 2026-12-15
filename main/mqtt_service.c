@@ -409,16 +409,22 @@ static void handle_command_json(char *json) {
             motion_handle(cmd_name, 0);
             /* stopmassage also cancels a running full-body program. The bed
              * has no documented cancel frame (all four candidate stop frames
-             * were verified ineffective on hardware); re-asserting the flat
-             * position preset stops the program's actuator movements.
-             * Requires an established BLE link, so report failure loudly. */
+             * were verified ineffective on hardware). Zeroing both massage
+             * sliders stops the program's motors without moving the bed's
+             * positions — unlike the flat preset, which would re-level the
+             * bed as a side effect. Report failure loudly if the link is down
+             * so the cancel isn't silently skipped. */
             if (strcmp(cmd_name, "stopmassage") == 0 &&
                 s_fullbody_program != FULLBODY_PROGRAM_NONE) {
                 s_fullbody_program = FULLBODY_PROGRAM_NONE;
-                esp_err_t flat_err = bedrest_send_command("flat", false, 0);
-                if (flat_err != ESP_OK) {
+                esp_err_t head_err = bedrest_send_command("headmassage",
+                                                          true, 0);
+                esp_err_t foot_err = bedrest_send_command("footmassage",
+                                                          true, 0);
+                if (head_err != ESP_OK || foot_err != ESP_OK) {
+                    esp_err_t first = head_err != ESP_OK ? head_err : foot_err;
                     mqtt_publish_cmd_response(cmd_name, false,
-                                              esp_err_to_name(flat_err));
+                                              esp_err_to_name(first));
                     cJSON_Delete(root);
                     return;
                 }
