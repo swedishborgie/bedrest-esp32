@@ -22,8 +22,9 @@
 static const char *TAG = "portal";
 
 /* WiFi scan bookkeeping. The SoftAP driver holds at most a few dozen BSS
- * entries; we ask for this many and wait up to SCAN_RETRY_COUNT x
- * SCAN_RETRY_DELAY_MS for the initial scan to finish. */
+ * entries; we ask for this many. If the initial scan is still running when
+ * /scan arrives, we retry up to SCAN_RETRY_COUNT x SCAN_RETRY_DELAY_MS
+ * (the WIFI_EVENT_SCAN_DONE event normally resolves it much sooner). */
 #define SCAN_RESULTS_MAX 20
 #define SCAN_RETRY_COUNT 5
 #define SCAN_RETRY_DELAY_MS 200
@@ -35,6 +36,19 @@ static const char *TAG = "portal";
 /* Set when the user submits the form; portal task then reboots. */
 static EventGroupHandle_t s_portal_done;
 #define PORTAL_DONE_BIT BIT0
+
+/* ---- WiFi scan state ----
+ *
+ * The scan kicked off in bedrest_portal_start() can still be running when
+ * the browser asks /scan; esp_wifi_scan_get_ap_records() then fails with
+ * ESP_ERR_WIFI_STATE ("scan in progress") rather than returning results,
+ * which showed up as an empty SSID list. handle_scan() now waits on the
+ * WIFI_EVENT_SCAN_DONE event (bounded by SCAN_POLL_COUNT x
+ * SCAN_POLL_DELAY_MS) before fetching the records. */
+#define SCAN_POLL_COUNT 30
+#define SCAN_POLL_DELAY_MS 200
+static EventGroupHandle_t s_scan_events;
+#define SCAN_DONE_BIT BIT1
 
 /* ---- HTTP handlers ---- */
 
@@ -53,17 +67,31 @@ static esp_err_t handle_root(httpd_req_t *req) {
     return send_response(req, "text/html; charset=utf-8", PORTAL_HTML_PAGE, -1);
 }
 
+static void wifi_event_handler(void *arg, esp_event_base_t base,
+                               int32_t event_id, void *data) {
+    if (event_id == WIFI_EVENT_SCAN_DONE && s_scan_events != NULL) {
+        xEventGroupSetBits(s_scan_events, SCAN_DONE_BIT);
+    }
+}
+
 static esp_err_t handle_scan(httpd_req_t *req) {
     wifi_ap_record_t ap_records[SCAN_RESULTS_MAX];
     uint16_t num = SCAN_RESULTS_MAX;
     esp_err_t err;
-    /* The initial scan may still be running; wait briefly for it. */
-    for (int attempt = 0; attempt < SCAN_RETRY_COUNT; attempt++) {
-        err = esp_wifi_scan_get_ap_records(&num, ap_records);
-        if (err == ESP_OK && num > 0) {
-            break;
+    /* Wait for the initial scan to finish (event-driven, with a bounded
+     * fallback poll), then fetch the record list. */
+    if (s_scan_events != NULL) {
+        xEventGroupWaitBits(s_scan_events, SCAN_DONE_BIT, pdFALSE, pdTRUE,
+                            pdMS_TO_TICKS(SCAN_POLL_COUNT * SCAN_POLL_DELAY_MS));
+    }
+    err = esp_wifi_scan_get_ap_records(&num, ap_records);
+    if (err != ESP_OK) {
+        /* Scan still running or failed: retry briefly before giving up. */
+        for (int attempt = 0; attempt < SCAN_RETRY_COUNT && err != ESP_OK;
+             attempt++) {
+            vTaskDelay(pdMS_TO_TICKS(SCAN_RETRY_DELAY_MS));
+            err = esp_wifi_scan_get_ap_records(&num, ap_records);
         }
-        vTaskDelay(pdMS_TO_TICKS(SCAN_RETRY_DELAY_MS));
     }
     if (err != ESP_OK || num == 0) {
         return send_response(req, "application/json", "[]", -1);
@@ -321,6 +349,9 @@ static void portal_task(void *arg) {
 
 esp_err_t bedrest_portal_start(void) {
     s_portal_done = xEventGroupCreate();
+    s_scan_events = xEventGroupCreate();
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(
+        WIFI_EVENT, WIFI_EVENT_SCAN_DONE, &wifi_event_handler, NULL, NULL));
 
     /* SoftAP interface. */
     esp_netif_create_default_wifi_ap();
@@ -345,9 +376,10 @@ esp_err_t bedrest_portal_start(void) {
 
     ESP_LOGI(TAG, "SoftAP started: %s (open)", ap_ssid);
 
-    /* Kick off a scan so /scan has results right away. */
+    /* Kick off a scan (non-blocking) so /scan has results right away. The
+     * SCAN_DONE event above tells handle_scan() when the list is ready. */
     wifi_scan_config_t scan_cfg = {.show_hidden = false};
-    esp_wifi_scan_start(&scan_cfg, true);
+    esp_wifi_scan_start(&scan_cfg, false);
 
     xTaskCreate(portal_task, "portal", 8192, NULL, 5, NULL);
     return ESP_OK;
