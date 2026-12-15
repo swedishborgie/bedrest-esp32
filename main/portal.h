@@ -1,12 +1,14 @@
 /**
- * Captive portal for one-time provisioning.
+ * Configuration web UI, served two ways:
  *
- * Starts an open SoftAP ("bedrest-setup-xxxxxx"), serves a small web page
- * where the user enters WiFi / MQTT / bed settings, and runs a tiny DNS
- * responder that answers every query with 0.0.0.0 so phones/tables pop up
- * their captive-portal detection prompt automatically. After the form is
- * submitted (POST /save) the config is written to NVS and the device reboots
- * into normal mode, tearing the AP down with it.
+ * 1. Captive-portal provisioning (bedrest_portal_start): open SoftAP
+ *    "bedrest-setup-xxxxxx" + DNS hijack so phones pop up the form when no
+ *    valid config exists or WiFi never connected.
+ * 2. Always-on config server (bedrest_config_http_start): the same HTTP
+ *    handlers on the live interface(s) at all times, so an already-provisioned
+ *    device can be reconfigured over the network without reflashing or a
+ *    serial console. Saving does NOT reboot: main applies the new settings
+ *    live (STA reconnect / MQTT restart).
  */
 #pragma once
 
@@ -15,3 +17,14 @@
 
 /** Start SoftAP + DNS hijack + HTTP portal. Does not block. */
 esp_err_t bedrest_portal_start(void);
+
+/** Start the config web UI on the current interfaces (STA and/or SoftAP).
+ *  Idempotent; safe to call before/after provisioning. The UI is open by
+ *  design (LAN tool); it exposes current settings with secrets masked. */
+esp_err_t bedrest_config_http_start(void);
+
+/** Install main's callback invoked after a successful POST /save in
+ *  always-on mode (bedrest_config_http_start), so the new configuration can
+ *  be applied live instead of rebooting. Call before starting services that
+ *  depend on the config. */
+void bedrest_portal_set_saved_callback(void (*fn)(void));

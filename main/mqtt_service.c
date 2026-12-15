@@ -743,6 +743,12 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
     }
 }
 
+static void (*s_client_cb)(esp_mqtt_client_handle_t);
+
+void mqtt_service_set_client_cb(void (*cb)(esp_mqtt_client_handle_t)) {
+    s_client_cb = cb;
+}
+
 bool mqtt_service_start(const char *label, const char *mqtt_uri,
                         const char *mqtt_user, const char *mqtt_pass) {
     if (label == NULL || mqtt_uri == NULL ||
@@ -785,6 +791,9 @@ bool mqtt_service_start(const char *label, const char *mqtt_uri,
     s_mqtt = esp_mqtt_client_init(&cfg);
     if (s_mqtt == NULL) {
         return false;
+    }
+    if (s_client_cb != NULL) {
+        s_client_cb(s_mqtt);
     }
     esp_mqtt_client_register_event(s_mqtt, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
     esp_mqtt_client_start(s_mqtt);

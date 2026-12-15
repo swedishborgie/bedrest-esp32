@@ -138,6 +138,126 @@ static void on_bed_link(bool connected, void *ctx) {
     mqtt_publish_availability(connected);
 }
 
+/* ---- service lifecycle (config-apply aware) ---- */
+
+/** MQTT client handle for teardown on config change. Kept here (not in
+ *  mqtt_service) so main owns the full restart sequence. */
+static esp_mqtt_client_handle_t s_mqtt_client;
+/** True once bedrest_ble_start() has run; NimBLE can only be initialized
+ *  once per boot, so a BLE-only config change cannot be applied live and we
+ *  reboot instead (see apply_config). */
+static bool s_ble_started;
+
+static void mqtt_client_captured(esp_mqtt_client_handle_t client) {
+    s_mqtt_client = client;
+}
+
+/** One-time wiring: hand the MQTT client handle to main so a config change
+ *  can tear it down and rebuild it. Idempotent; safe to call from both the
+ *  first-run and restart paths. */
+static void wire_mqtt_client_capture(void) {
+    static bool s_wired;
+    if (!s_wired) {
+        s_wired = true;
+        mqtt_service_set_client_cb(mqtt_client_captured);
+    }
+}
+
+/** Bring up MQTT (+ BLE on first run) from the current s_cfg. Retries
+ *  forever on MQTT failure so a bad broker URI never strands the device;
+ *  the config web UI stays reachable throughout, which is how the user fixes
+ *  it without serial access. */
+static void start_services_task(void *arg) {
+    wire_mqtt_client_capture();
+    while (!mqtt_service_start(s_cfg.label, s_cfg.mqtt_uri, s_cfg.mqtt_user,
+                               s_cfg.mqtt_pass)) {
+        ESP_LOGE(TAG, "MQTT service failed to start; retrying in 30s");
+        vTaskDelay(pdMS_TO_TICKS(30000));
+    }
+
+    uint8_t mac[BEDREST_MAC_BYTES];
+    if (!bedrest_config_mac_bytes(&s_cfg, mac)) {
+        ESP_LOGE(TAG, "Invalid bed MAC: '%s'", s_cfg.bed_mac);
+        vTaskDelete(NULL);
+        return;
+    }
+
+    /* A BLE fault (e.g. controller sync failure) must not brick the whole
+     * device into a reboot loop: log it and keep MQTT/HA running so the rest
+     * of the system still works and the failure is visible in logs. */
+    esp_err_t ble_rc = bedrest_ble_start(mac, s_cfg.label, on_bed_status,
+                                         NULL, on_bed_link);
+    if (ble_rc != ESP_OK) {
+        ESP_LOGE(TAG, "BLE failed to start (%s); continuing without bed link",
+                 esp_err_to_name(ble_rc));
+    } else {
+        s_ble_started = true;
+    }
+
+    ESP_LOGI(TAG, "BedREST %s (%s) up for bed '%s'",
+             BEDREST_FIRMWARE_VERSION, BEDREST_GIT_COMMIT, s_cfg.label);
+    vTaskDelete(NULL);
+}
+
+/** Portal save callback (always-on config mode): apply the new NVS config
+ *  live. WiFi/MQTT changes reconnect in place; bed MAC / label changes need
+ *  a BLE restart, and NimBLE cannot be re-initialized after shutdown, so
+ *  those cases reboot (the form warns about this). */
+static void on_config_saved(void) {
+    bedrest_config_t new_cfg;
+    if (!bedrest_config_load(&new_cfg)) {
+        ESP_LOGE(TAG, "Saved config failed validation; keeping current run");
+        return;
+    }
+
+    bool wifi_changed = strcmp(new_cfg.ssid, s_cfg.ssid) != 0 ||
+                        strcmp(new_cfg.pass, s_cfg.pass) != 0;
+    bool mqtt_changed = strcmp(new_cfg.mqtt_uri, s_cfg.mqtt_uri) != 0 ||
+                        strcmp(new_cfg.mqtt_user, s_cfg.mqtt_user) != 0 ||
+                        strcmp(new_cfg.mqtt_pass, s_cfg.mqtt_pass) != 0;
+    bool ble_changed = strcmp(new_cfg.bed_mac, s_cfg.bed_mac) != 0 ||
+                       strcmp(new_cfg.label, s_cfg.label) != 0;
+
+    /* OTA feed: re-init from the new config (token never reaches logs). */
+    bedrest_ota_init(new_cfg.ota_url_base, new_cfg.ota_token);
+
+    if (ble_changed && s_ble_started) {
+        ESP_LOGW(TAG, "Bed MAC/label changed after BLE start; rebooting to "
+                 "apply");
+        esp_restart();
+        return;
+    }
+
+    if (mqtt_changed || ble_changed) {
+        /* Tear down MQTT so start_services_task rebuilds it from s_cfg.
+         * BLE stays up when only MQTT changed; when the bed MAC changed we
+         * would have rebooted above. */
+        if (s_mqtt_client != NULL) {
+            esp_mqtt_client_stop(s_mqtt_client);
+            esp_mqtt_client_destroy(s_mqtt_client);
+            s_mqtt_client = NULL;
+        }
+    }
+
+    s_cfg = new_cfg;
+
+    if (wifi_changed) {
+        ESP_LOGI(TAG, "WiFi config changed; reconnecting STA");
+        /* esp_wifi_set_config while started applies on the next connect. */
+        wifi_config_t wc = {0};
+        strlcpy((char *)wc.sta.ssid, s_cfg.ssid, sizeof(wc.sta.ssid));
+        strlcpy((char *)wc.sta.password, s_cfg.pass, sizeof(wc.sta.password));
+        ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wc));
+        s_connect_failures = 0;
+        esp_wifi_disconnect();
+        esp_wifi_connect();
+    }
+
+    if (mqtt_changed || ble_changed) {
+        xTaskCreate(start_services_task, "services", 8192, NULL, 5, NULL);
+    }
+}
+
 /* ---- main ---- */
 void app_main(void) {
     ESP_ERROR_CHECK(bedrest_config_nvs_init());
@@ -155,6 +275,10 @@ void app_main(void) {
         ESP_LOGW(TAG, "Could not commit OTA image: %s",
                  esp_err_to_name(rollback_err));
     }
+
+    /* The config web UI runs all the time, not just during provisioning:
+     * saves apply live via on_config_saved() instead of rebooting. */
+    bedrest_portal_set_saved_callback(on_config_saved);
 
     if (!bedrest_config_load(&s_cfg)) {
         ESP_LOGW(TAG, "No valid configuration stored; starting setup portal");
@@ -209,34 +333,12 @@ void app_main(void) {
         return;
     }
 
-    /* Retry instead of stranding the device: a failed client init/start is
-     * usually transient (memory pressure) or a broker URI problem the user
-     * can fix via the portal after re-provisioning. Either way, keeping
-     * retrying beats sitting idle until the next power cycle. BLE starts
-     * only after MQTT is up so the availability callback always has a
-     * client to publish to. */
-    while (!mqtt_service_start(s_cfg.label, s_cfg.mqtt_uri, s_cfg.mqtt_user,
-                               s_cfg.mqtt_pass)) {
-        ESP_LOGE(TAG, "MQTT service failed to start; retrying in 30s");
-        vTaskDelay(pdMS_TO_TICKS(30000));
-    }
+    /* Always-on config UI on the STA link (open by design; LAN tool). */
+    ESP_ERROR_CHECK(bedrest_config_http_start());
 
-    uint8_t mac[BEDREST_MAC_BYTES];
-    if (!bedrest_config_mac_bytes(&s_cfg, mac)) {
-        ESP_LOGE(TAG, "Invalid bed MAC: '%s'", s_cfg.bed_mac);
-        return;
-    }
-
-    /* A BLE fault (e.g. controller sync failure) must not brick the whole
-     * device into a reboot loop: log it and keep MQTT/HA running so the rest
-     * of the system still works and the failure is visible in logs. */
-    esp_err_t ble_rc = bedrest_ble_start(mac, s_cfg.label, on_bed_status,
-                                         NULL, on_bed_link);
-    if (ble_rc != ESP_OK) {
-        ESP_LOGE(TAG, "BLE failed to start (%s); continuing without bed link",
-                 esp_err_to_name(ble_rc));
-    }
-
-    ESP_LOGI(TAG, "BedREST %s (%s) up for bed '%s'",
-             BEDREST_FIRMWARE_VERSION, BEDREST_GIT_COMMIT, s_cfg.label);
+    /* Services come up in a task: MQTT retries forever instead of stranding
+     * the device, and the same task serves config-apply restarts. BLE starts
+     * only after MQTT is up so the availability callback always has a client
+     * to publish to. */
+    xTaskCreate(start_services_task, "services", 8192, NULL, 5, NULL);
 }

@@ -13,6 +13,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include "mqtt_client.h"
 #include "ble_bed.h"
 
 /** Initialize topic buffers from `label` and connect to the broker configured
@@ -21,6 +22,11 @@
  *  start BLE-dependent publishing). */
 bool mqtt_service_start(const char *label, const char *mqtt_uri,
                         const char *mqtt_user, const char *mqtt_pass);
+
+/** Install a callback receiving the esp-mqtt client handle right after init.
+ *  main uses this to tear the client down when a config change requires an
+ *  MQTT restart (see on_config_saved in main.c). */
+void mqtt_service_set_client_cb(void (*cb)(esp_mqtt_client_handle_t));
 
 /** Publish the bed's reported positions/massage levels: per-attribute
  *  retained topics plus the combined JSON status blob, then run the motion
