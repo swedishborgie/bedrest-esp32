@@ -279,6 +279,19 @@ static esp_err_t motion_send_stop_cmd(const char *cmd_name) {
     return bedrest_send_command(cmd_name, false, 0);
 }
 
+/* ---- full-body massage program tracking ----
+ *
+ * The bed starts a timed full-body program with 55 00 <preset> and offers no
+ * documented cancel frame: stopmassage/stopmassagemotion/stopmotion/stoptimer
+ * were all verified on hardware to NOT interrupt it (only dropping the BLE
+ * link did, which is not acceptable). So we track the running program here
+ * and, on "stopmassage", cancel it by re-issuing a position preset command
+ * (flat) plus the massage stop frames — the same combination the bed's own
+ * remote effectively performs. If hardware testing shows flat alone is enough
+ * (or needs company), adjust the sequence below. */
+#define FULLBODY_PROGRAM_NONE 0
+static uint8_t s_fullbody_program; /* 0 = idle, else last preset value */
+
 /** Watchdog force-stop notifier: report on the command response topic so
  *  HA/logs see why motion was cut. */
 static void motion_watchdog_stopped(const char *reason) {
@@ -394,6 +407,22 @@ static void handle_command_json(char *json) {
              strcmp(cmd_name, "stopmassagemotion") == 0 ||
              strcmp(cmd_name, "stopmassage") == 0)) {
             motion_handle(cmd_name, 0);
+            /* stopmassage also cancels a running full-body program. The bed
+             * has no documented cancel frame (all four candidate stop frames
+             * were verified ineffective on hardware); re-asserting the flat
+             * position preset stops the program's actuator movements.
+             * Requires an established BLE link, so report failure loudly. */
+            if (strcmp(cmd_name, "stopmassage") == 0 &&
+                s_fullbody_program != FULLBODY_PROGRAM_NONE) {
+                s_fullbody_program = FULLBODY_PROGRAM_NONE;
+                esp_err_t flat_err = bedrest_send_command("flat", false, 0);
+                if (flat_err != ESP_OK) {
+                    mqtt_publish_cmd_response(cmd_name, false,
+                                              esp_err_to_name(flat_err));
+                    cJSON_Delete(root);
+                    return;
+                }
+            }
             mqtt_publish_cmd_response(cmd_name, true, NULL);
             cJSON_Delete(root);
             return;
@@ -437,6 +466,10 @@ static void handle_command_json(char *json) {
                 err = "unknown command or value out of range";
             } else if (send_err != ESP_OK) {
                 err = esp_err_to_name(send_err); /* e.g. bed not connected */
+            } else if (strcmp(cmd_name, "fullbodymassage") == 0) {
+                /* Track the running program so stopmassage can cancel it. */
+                s_fullbody_program = has_value ? (uint8_t)value
+                                               : FULLBODY_PROGRAM_NONE;
             }
         }
 
@@ -612,16 +645,21 @@ static void publish_ha_discovery(void) {
     for (size_t i = 0; i < sizeof(motions) / sizeof(motions[0]); i++) {
         HA_PUBLISH("button", motions[i].id, motions[i].name);
     }
-    HA_PUBLISH("button", "stopmotion", "Stop Motion");
-    HA_PUBLISH("button", "stopmassagemotion", "Stop Massage Motion");
-    HA_PUBLISH("button", "stopmassage", "Stop Massage");
+    /* Names follow the reference README: stopmotion halts head/foot position
+     * movement; stopmassagemotion halts the massage motors immediately.
+     * (The bed's own remote labels these STOP MOTION / STOP MASSAGE.) */
+    HA_PUBLISH("button", "stopmotion", "Stop Position Motion");
+    HA_PUBLISH("button", "stopmassagemotion", "Stop Massage Motors");
+    /* stopmassage (0x55 35 60) is a separate preset-style command on the bed;
+     * keep it reachable but out of the way. */
+    HA_PUBLISH("button", "stopmassage", "Stop Massage (Preset Cmd)");
 
     /* Full-body massage preset select: options are the wire values 0x41-0x44
      * sent back as decimal. Fire-and-forget (bed reports no active preset).
      * cmd_name == object_id here; set explicitly for symmetry. */
     e.options_json = "[\"65\",\"66\",\"67\",\"68\"]";
     e.cmd_name = "fullbodymassage";
-    HA_PUBLISH("select", "fullbodymassage", "Full Body Massage");
+    HA_PUBLISH("select", "fullbodymassage", "Full Body Massage Program");
 
     /* OTA status text sensors: current firmware version, latest release seen
      * by the last check_update, and install progress percent. Buttons below
