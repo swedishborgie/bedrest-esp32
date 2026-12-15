@@ -37,9 +37,22 @@ size_t ha_discovery_config(char *out, size_t out_size,
         if (e->attr == NULL || e->min_val > e->max_val) {
             ok = false;
         } else {
+            /* Without a command template HA publishes the bare slider value
+             * ("46"), which the firmware rejects. Emit a cmd_tpl that wraps
+             * it: {"cmd":"<object_id>","value":{{ value }}} — object ids for
+             * number entities are exactly the bed's parameterized command
+             * names (headposition, footposition, headmassage, footmassage,
+             * lightbrightness, lighttimer). */
+            char tpl[160];
             char stat_t[64];
-            ok = fmt_or_fail(stat_t, sizeof(stat_t), "~/state/%s", e->attr);
-            ok = cJSON_AddStringToObject(root, "cmd_t", "~/cmd") &&
+            const char *cmd_name = e->cmd_name != NULL ? e->cmd_name
+                                                        : e->object_id;
+            ok = fmt_or_fail(tpl, sizeof(tpl),
+                             "{\"cmd\":\"%s\",\"value\":{{ value }}}",
+                             cmd_name) &&
+                 fmt_or_fail(stat_t, sizeof(stat_t), "~/state/%s", e->attr);
+            ok = ok && cJSON_AddStringToObject(root, "cmd_t", "~/cmd") &&
+                 cJSON_AddStringToObject(root, "cmd_tpl", tpl) &&
                  cJSON_AddStringToObject(root, "stat_t", stat_t) &&
                  cJSON_AddNumberToObject(root, "min", e->min_val) &&
                  cJSON_AddNumberToObject(root, "max", e->max_val) &&
@@ -81,15 +94,19 @@ size_t ha_discovery_config(char *out, size_t out_size,
             ok = false;
         } else {
             char tpl[160];
+            const char *cmd_name = e->cmd_name != NULL ? e->cmd_name
+                                                        : e->object_id;
             ok = fmt_or_fail(tpl, sizeof(tpl),
                              "{\"cmd\":\"%s\",\"value\":{{ value }}}",
-                             e->object_id);
+                             cmd_name);
             /* The template contains HA {{ value }} placeholders inside a
              * JSON string; cJSON escapes the braces harmlessly (they are not
-             * special in JSON) and HA unescapes them back. */
+             * special in JSON) and HA unescapes them back. Key must be
+             * cmd_tpl (command_template): pl_tpl is not an HA abbreviation,
+             * so it was dropped and HA sent bare option strings. */
             ok = cJSON_AddStringToObject(root, "cmd_t", "~/cmd") &&
                  cJSON_AddItemToObject(root, "options", options) &&
-                 cJSON_AddStringToObject(root, "pl_tpl", tpl);
+                 cJSON_AddStringToObject(root, "cmd_tpl", tpl);
         }
     } else if (ok && strcmp(e->component, "text_sensor") == 0) {
         /* Verbatim state topic; the firmware publishes plain strings.

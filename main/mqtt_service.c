@@ -554,22 +554,29 @@ static void publish_ha_discovery(void) {
 
     /* Availability sensor: gates every other entity's usability. */
     e.attr = NULL;
+    e.cmd_name = NULL;
     HA_PUBLISH("binary_sensor", "availability", "Bed Connectivity");
 
     /* Number entities: positions and massage levels (sliders). Ranges match
      * the wire protocol limits enforced by bedrest_encode_arg() (see
-     * ARG_COMMANDS): position 0-100, massage level 0-10. */
+     * ARG_COMMANDS): position 0-100, massage level 0-10. The object id is
+     * snake_case for HA but the encoder wants its own names, so cmd_name
+     * maps them explicitly. */
     e.attr = "head_pos";
+    e.cmd_name = "headposition";
     e.min_val = BED_POSITION_MIN;
     e.max_val = BED_POSITION_MAX;
     HA_PUBLISH("number", "head_position", "Head Position");
     e.attr = "foot_pos";
+    e.cmd_name = "footposition";
     HA_PUBLISH("number", "foot_position", "Foot Position");
     e.attr = "head_massage";
+    e.cmd_name = "headmassage";
     e.min_val = BED_MASSAGE_MIN;
     e.max_val = BED_MASSAGE_MAX;
     HA_PUBLISH("number", "head_massage", "Head Massage");
     e.attr = "foot_massage";
+    e.cmd_name = "footmassage";
     HA_PUBLISH("number", "foot_massage", "Foot Massage");
 
     /* One-shot buttons (names humanized for the dashboard). */
@@ -582,6 +589,7 @@ static void publish_ha_discovery(void) {
         {"memrecall3", "Recall Preset 3"}, {"memrecall4", "Recall Preset 4"},
     };
     e.attr = NULL;
+    e.cmd_name = NULL;
     e.min_val = 0;
     e.max_val = 0;
     e.timeout_ms = 0;
@@ -609,8 +617,10 @@ static void publish_ha_discovery(void) {
     HA_PUBLISH("button", "stopmassage", "Stop Massage");
 
     /* Full-body massage preset select: options are the wire values 0x41-0x44
-     * sent back as decimal. Fire-and-forget (bed reports no active preset). */
+     * sent back as decimal. Fire-and-forget (bed reports no active preset).
+     * cmd_name == object_id here; set explicitly for symmetry. */
     e.options_json = "[\"65\",\"66\",\"67\",\"68\"]";
+    e.cmd_name = "fullbodymassage";
     HA_PUBLISH("select", "fullbodymassage", "Full Body Massage");
 
     /* OTA status text sensors: current firmware version, latest release seen

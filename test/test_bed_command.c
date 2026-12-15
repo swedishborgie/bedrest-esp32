@@ -271,6 +271,18 @@ static void test_ha_discovery_number(void) {
     expect_true("number: command topic", strstr(out, "\"cmd_t\":\"~/cmd\"") != NULL);
     expect_true("number: state topic", strstr(out, "\"stat_t\":\"~/state/head_pos\"") != NULL);
     expect_true("number: range", strstr(out, "\"min\":0,\"max\":100") != NULL);
+    /* Without a command template HA publishes the bare slider value and the
+     * firmware rejects it; cmd_tpl wraps it into {"cmd":...,"value":...}.
+     * With cmd_name unset, object_id is used as the wire name. */
+    expect_true("number: cmd_tpl falls back to object_id",
+                strstr(out, "\\\"cmd\\\":\\\"head_position\\\"") != NULL);
+    e.cmd_name = "headposition";
+    n = ha_discovery_config(out, sizeof(out), &e);
+    expect_true("number+cmd_name: produced output", n > 0);
+    expect_true("number: cmd_tpl wraps value",
+                strstr(out, "\"cmd_tpl\":\"{\\\"cmd\\\":\\\"headposition\\\","
+                           "\\\"value\\\":{{ value }}}\"") != NULL);
+    e.cmd_name = NULL;
     expect_true("number: device id",
                 strstr(out, "\"identifiers\":[\"bedrest_alice\"]") != NULL);
     /* HA 2023.4+ dropped the short-form plural device "names": configs with
@@ -297,10 +309,13 @@ static void test_ha_discovery_button(void) {
     };
     size_t n = ha_discovery_config(out, sizeof(out), &e);
     expect_true("button: produced output", n > 0);
-    /* The payload is JSON-escaped inside the config: pl_cmd holds the string
-     * {"cmd":"flat"} with its quotes escaped. */
+    /* The payload is JSON-escaped inside the config: pl_prs (HA's
+     * payload_press abbreviation) holds the string {"cmd":"flat"} with its
+     * quotes escaped. An earlier pl_cmd key was silently dropped and HA fell
+     * back to publishing "PRESS", which the firmware rejects. */
     expect_true("button: payload",
                 strstr(out, "\\\"cmd\\\":\\\"flat\\\"") != NULL);
+    expect_true("button: pl_prs key", strstr(out, "\"pl_prs\"") != NULL);
 
     /* With timeout the payload carries timeout_ms. */
     e.timeout_ms = 3000;
@@ -324,9 +339,11 @@ static void test_ha_discovery_select_and_availability(void) {
     size_t n = ha_discovery_config(out, sizeof(out), &e);
     expect_true("select: produced output", n > 0);
     expect_true("select: options", strstr(out, "\"options\":[\"65\",\"66\"]") != NULL);
-    /* pl_tpl is {"cmd":"fullbodymassage","value":{{ value }}} escaped. */
-    expect_true("select: pl_tpl",
+    /* cmd_tpl (command_template; pl_tpl is not an HA abbreviation and was
+     * dropped) holds {"cmd":"fullbodymassage","value":{{ value }}}. */
+    expect_true("select: cmd_tpl",
                 strstr(out, "\\\"value\\\":{{ value }}") != NULL);
+    expect_true("select: no pl_tpl", strstr(out, "pl_tpl") == NULL);
 
     /* Bad options must fail. */
     e.options_json = "65";
@@ -397,8 +414,8 @@ static void test_ha_discovery_escaping(void) {
     doc = cJSON_Parse(out);
     expect_true("escape: button doc parses", doc != NULL);
     if (doc != NULL) {
-        const cJSON *pl = cJSON_GetObjectItemCaseSensitive(doc, "pl_cmd");
-        expect_true("escape: pl_cmd is string", cJSON_IsString(pl));
+        const cJSON *pl = cJSON_GetObjectItemCaseSensitive(doc, "pl_prs");
+        expect_true("escape: pl_prs is string", cJSON_IsString(pl));
         if (cJSON_IsString(pl)) {
             /* The inner payload must itself be valid JSON. */
             cJSON *inner = cJSON_Parse(pl->valuestring);

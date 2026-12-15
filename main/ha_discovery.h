@@ -44,6 +44,9 @@ typedef struct {
     const char *object_id;    /**< unique within the device (snake_case). */
     const char *name;         /**< friendly name shown in HA. */
     const char *attr;         /**< number: state attribute name (head_pos, ...). */
+    const char *cmd_name;     /**< number/select: wire command name when it
+                                 differs from object_id (e.g. head_position
+                                 -> "headposition"). NULL = use object_id. */
     int min_val;              /**< number: minimum value. */
     int max_val;              /**< number: maximum value. */
     unsigned timeout_ms;      /**< button: optional momentary timeout in payload. */
