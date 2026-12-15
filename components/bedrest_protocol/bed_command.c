@@ -39,11 +39,13 @@ static const bedrest_arg_cmd_t ARG_COMMANDS[] = {
     { "footmassage",    0,    0x0a,   2, 1, { 0x55, 0x54, 0x00, 0x00 }, 4 },
     { "lightbrightness", 0,   0x7c,   2, 1, { 0x55, 0x5A, 0x00, 0x00 }, 4 },
     { "lighttimer",     0,    0xFFFF, 2, 2, { 0x55, 0x5F, 0x00, 0x00 }, 4 },
-    /* Full-body massage intensity L (0-10): wire frame is 55 40 <L> (the
-     * cmd byte 0x40 is fixed; the intensity rides in the data slot). L=0
-     * cancels a running program, which is why min is 0. Values 1-4 double as
-     * the legacy bedrest.js program presets — see bedrest_protocol.h. */
-    { "fullbodymassage", 0,    0x0a,   2, 1, { 0x55, 0x40, 0x00, 0x00 },  4 },
+    /* Full-body massage programs 1-4. Wire frames are 3 bytes with the
+     * program byte in the cmd slot: 55 41 14 / 55 42 17 / 55 43 16 / 55 44 11.
+     * Identical to bedrest.js (arg injected at pos 1 of 55 00 00) and to the
+     * Reverie app's Service108 massageToLevel(1..4), which builds the cmd hex
+     * string by concatenation ("4"+"1" -> 41, not a 0x40 cmd + data byte).
+     * See /home/mpowers/Projects/reverie-analysis/FINDINGS.md. */
+    { "fullbodymassage", 0x41, 0x44,  1, 1, { 0x55, 0x00, 0x00 },        3 },
 };
 
 static const size_t ARG_COMMAND_COUNT = sizeof(ARG_COMMANDS) / sizeof(ARG_COMMANDS[0]);
@@ -51,14 +53,6 @@ static const size_t ARG_COMMAND_COUNT = sizeof(ARG_COMMANDS) / sizeof(ARG_COMMAN
 size_t bedrest_encode_fixed(const char *name, uint8_t *out, size_t out_size) {
     if (name == NULL || out == NULL) {
         return 0;
-    }
-    /* Parameterized commands win on name collision: a command that exists in
-     * both tables must be encoded with its argument, never as a bare fixed
-     * frame (fullbodymassage vs. the legacy stoptimer 55 00 <preset> entry). */
-    for (size_t i = 0; i < ARG_COMMAND_COUNT; i++) {
-        if (strcmp(ARG_COMMANDS[i].name, name) == 0) {
-            return 0;
-        }
     }
     for (size_t i = 0; i < FIXED_COMMAND_COUNT; i++) {
         if (strcmp(FIXED_COMMANDS[i].name, name) == 0) {

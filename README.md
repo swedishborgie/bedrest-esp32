@@ -132,13 +132,17 @@ All commands from the original bedrest are supported:
 
 **Parameterized** (decimal `value`): `headposition` (0–100), `footposition`
 (0–100), `headmassage` (0–10), `footmassage` (0–10), `lightbrightness`
-(0–124), `lighttimer` (0–65535), `fullbodymassage` (0–10; 1–4 start the
-legacy massage programs, 0 cancels a running program — wire bytes
-`55 40 00 15`).
+(0–124), `lighttimer` (0–65535), `fullbodymassage` (0x41–0x44, i.e. 65–68;
+starts one of the four full-body massage programs — wire bytes `55 41 14`
+.. `55 44 11`, matching the Reverie app's Service108 `massageToLevel(1..4)`).
 
 **Full-body massage cancel**: `stopmassage` also cancels a running full-body
-program by sending `fullbodymassage=0` (the bed has no dedicated cancel
-frame; `stopmotion` et al. were verified ineffective on hardware).
+program by zeroing both wave massage sliders (`headmassage`/`footmassage`
+to 0). The bed has no dedicated cancel frame; `stopmotion`, `stoptimer` and
+`stopmassage` itself were all verified ineffective on hardware. Both zeroing
+frames are sent unconditionally on every `stopmassage` — the bed reports no
+active program, so the firmware cannot tell whether one is running (e.g.
+started from the physical remote or before a reboot).
 
 The former massage-motion stop command was removed: it never stopped the
 bed's massage motors on hardware.

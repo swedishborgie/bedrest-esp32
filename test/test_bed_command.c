@@ -148,22 +148,20 @@ static void test_arg_commands(void) {
     const uint8_t want_timer[] = { 0x55, 0x5F, 0x12, 0x34 };
     expect_bytes("lighttimer=0x1234", buf, n, want_timer, sizeof(want_timer));
 
-    /* fullbodymassage: frame 55 40 <L>, intensity in the data slot.
-     * L=1: checksum 0x55 ^ 0x40 ^ 0x01 = 0x14. */
-    n = bedrest_encode_arg("fullbodymassage", 1, buf, sizeof(buf));
-    const uint8_t want_fb[] = { 0x55, 0x40, 0x01, 0x14 };
-    expect_bytes("fullbodymassage=1", buf, n, want_fb, sizeof(want_fb));
-    /* L=0 is the cancel frame: checksum 0x55 ^ 0x40 = 0x15. */
-    n = bedrest_encode_arg("fullbodymassage", 0, buf, sizeof(buf));
-    const uint8_t want_fb_stop[] = { 0x55, 0x40, 0x00, 0x15 };
-    expect_bytes("fullbodymassage=0 (cancel)", buf, n, want_fb_stop,
-                 sizeof(want_fb_stop));
-    /* L=10 max. */
-    n = bedrest_encode_arg("fullbodymassage", 10, buf, sizeof(buf));
-    const uint8_t want_fb_max[] = { 0x55, 0x40, 0x0A, 0x1F };
-    expect_bytes("fullbodymassage=10", buf, n, want_fb_max,
+    /* fullbodymassage: 55 41..44 (program byte in the cmd slot), matching
+     * bedrest.js and the Reverie app's Service108 massageToLevel(1..4).
+     * 0x41: checksum 0x55 ^ 0x41 = 0x14. */
+    n = bedrest_encode_arg("fullbodymassage", 0x41, buf, sizeof(buf));
+    const uint8_t want_fb[] = { 0x55, 0x41, 0x14 };
+    expect_bytes("fullbodymassage=0x41", buf, n, want_fb, sizeof(want_fb));
+    n = bedrest_encode_arg("fullbodymassage", 0x44, buf, sizeof(buf));
+    const uint8_t want_fb_max[] = { 0x55, 0x44, 0x11 };
+    expect_bytes("fullbodymassage=0x44", buf, n, want_fb_max,
                  sizeof(want_fb_max));
-    assert(bedrest_encode_arg("fullbodymassage", 11, buf, sizeof(buf)) == 0);
+    /* Out-of-range presets are rejected (0x40 is not a program). */
+    assert(bedrest_encode_arg("fullbodymassage", 0x40, buf, sizeof(buf)) == 0);
+    assert(bedrest_encode_arg("fullbodymassage", 0x45, buf, sizeof(buf)) == 0);
+    assert(bedrest_encode_arg("fullbodymassage", 0, buf, sizeof(buf)) == 0);
 
     /* Massage levels capped at 10 (0x0a). */
     assert(bedrest_encode_arg("headmassage", 10, buf, sizeof(buf)) == 4);
@@ -244,10 +242,10 @@ static void test_mqtt_decimal_value_conversion(void) {
         { "footmassage", 10 },
         { "lightbrightness", 124 },
         { "lighttimer", 65535 },
-        { "fullbodymassage", 0 },
-        { "fullbodymassage", 1 },
-        { "fullbodymassage", 4 },
-        { "fullbodymassage", 10 },
+        { "fullbodymassage", 0x41 },
+        { "fullbodymassage", 0x42 },
+        { "fullbodymassage", 0x43 },
+        { "fullbodymassage", 0x44 },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         char what[80];
@@ -259,7 +257,7 @@ static void test_mqtt_decimal_value_conversion(void) {
     /* Out-of-range values must be rejected by the encoder. */
     assert(bedrest_encode_arg("headposition", 101, buf, sizeof(buf)) == 0);
     assert(bedrest_encode_arg("footmassage", 11, buf, sizeof(buf)) == 0);
-    assert(bedrest_encode_arg("fullbodymassage", 11, buf, sizeof(buf)) == 0);
+    assert(bedrest_encode_arg("fullbodymassage", 0x45, buf, sizeof(buf)) == 0);
 }
 
 
@@ -345,13 +343,13 @@ static void test_ha_discovery_select_and_availability(void) {
         .component = "select",
         .object_id = "fullbodymassage",
         .name = "Full Body Massage",
-        .options_json = "[\"65\",\"66\",\"0\"]",
+        .options_json = "[\"65\",\"66\",\"67\",\"68\"]",
         .device_id = "bedrest_alice",
         .device_name = "alice Bed",
     };
     size_t n = ha_discovery_config(out, sizeof(out), &e);
     expect_true("select: produced output", n > 0);
-    expect_true("select: options", strstr(out, "\"options\":[\"65\",\"66\",\"0\"]") != NULL);
+    expect_true("select: options", strstr(out, "\"options\":[\"65\",\"66\",\"67\",\"68\"]") != NULL);
     /* cmd_tpl (command_template; pl_tpl is not an HA abbreviation and was
      * dropped) holds {"cmd":"fullbodymassage","value":{{ value }}}. */
     expect_true("select: cmd_tpl",

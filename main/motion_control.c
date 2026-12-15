@@ -195,10 +195,13 @@ void motion_force_stop(const char *reason, bool send_stop) {
     }
     ESP_LOGW(TAG, "Motion force-stop (%s)", reason ? reason : "unspecified");
     if (send_stop && s_send_stop != NULL) {
-        /* stopmassage clears both the position and massage latch groups, so
-         * one frame force-stops everything. */
-        if (active & MOTION_MASSAGE_MASK || active & MOTION_POSITION_MASK) {
+        /* stopmassage only clears the massage latch group, so position
+         * motion still needs its own stop frame — send both when needed. */
+        if (active & MOTION_MASSAGE_MASK) {
             s_send_stop("stopmassage");
+        }
+        if (active & MOTION_POSITION_MASK) {
+            s_send_stop("stopmotion");
         }
     }
 }

@@ -279,18 +279,18 @@ static esp_err_t motion_send_stop_cmd(const char *cmd_name) {
     return bedrest_send_command(cmd_name, false, 0);
 }
 
-/* ---- full-body massage program tracking ----
+/* ---- full-body massage cancel ----
  *
- * The bed starts a timed full-body program with 55 00 <preset> or the
- * intensity frame 55 40 <L>; stopmassage/stopmotion/stoptimer were all
- * verified on hardware to NOT interrupt it. Programs are
- * cancelled by sending the intensity frame with L=0 — fullbodymassage value
- * 0, wire bytes 55 40 00 15 — so we track the running program here and
- * cancel it with that frame. If the bed still ignores it for 55 00-started
- * programs, fall back to zeroing both wave massage sliders
- * (headmassage/footmassage 0), which was verified to stop the motors. */
-#define FULLBODY_PROGRAM_NONE 0
-static uint8_t s_fullbody_program; /* 0 = idle, else last preset value */
+ * The bed starts a timed full-body program with fullbodymassage 0x41-0x44
+ * (55 41..44, matching the Reverie app's Service108 massageToLevel(1..4)).
+ * The bed exposes NO cancel frame: stopmassage (55 35 60), stopmotion and
+ * stoptimer were all verified on hardware NOT to interrupt a running
+ * program. The one cancel verified on hardware is zeroing both wave massage
+ * sliders (headmassage/footmassage 0), which stops the motors without moving
+ * the bed's positions. We always send both on stopmassage: the bed reports
+ * no active program, so we cannot know whether a program is running (it may
+ * have been started by the physical remote or before a reboot). The extra
+ * two frames are harmless when nothing is running. */
 
 /** Watchdog force-stop notifier: report on the command response topic so
  *  HA/logs see why motion was cut. */
@@ -406,19 +406,23 @@ static void handle_command_json(char *json) {
             (strcmp(cmd_name, "stopmotion") == 0 ||
              strcmp(cmd_name, "stopmassage") == 0)) {
             motion_handle(cmd_name, 0);
-            /* stopmassage also cancels a running full-body program with the
-             * intensity-zero frame: fullbodymassage level 0 (55 40 00 15).
-             * Report failure loudly if the link is down so the cancel isn't
-             * silently skipped. */
-            if (strcmp(cmd_name, "stopmassage") == 0 &&
-                s_fullbody_program != FULLBODY_PROGRAM_NONE) {
-                s_fullbody_program = FULLBODY_PROGRAM_NONE;
-                esp_err_t fb_err = bedrest_send_command("fullbodymassage",
-                                                        true,
-                                                        BED_FULLBODY_MIN);
-                if (fb_err != ESP_OK) {
+            /* stopmassage also cancels a running full-body program. The bed
+             * has no dedicated cancel frame (all four candidate stop frames
+             * were verified ineffective on hardware). Zeroing both wave
+             * massage sliders stops the program's motors without moving the
+             * bed's positions. Sent unconditionally: the bed reports no
+             * active program, so we cannot know one is running. Report
+             * failure loudly if the link is down so the cancel isn't silently
+             * skipped. */
+            if (strcmp(cmd_name, "stopmassage") == 0) {
+                esp_err_t head_err = bedrest_send_command("headmassage",
+                                                          true, 0);
+                esp_err_t foot_err = bedrest_send_command("footmassage",
+                                                          true, 0);
+                if (head_err != ESP_OK || foot_err != ESP_OK) {
+                    esp_err_t first = head_err != ESP_OK ? head_err : foot_err;
                     mqtt_publish_cmd_response(cmd_name, false,
-                                              esp_err_to_name(fb_err));
+                                              esp_err_to_name(first));
                     cJSON_Delete(root);
                     return;
                 }
@@ -466,12 +470,6 @@ static void handle_command_json(char *json) {
                 err = "unknown command or value out of range";
             } else if (send_err != ESP_OK) {
                 err = esp_err_to_name(send_err); /* e.g. bed not connected */
-            } else if (strcmp(cmd_name, "fullbodymassage") == 0) {
-                /* Track the running program so stopmassage can cancel it.
-                 * Level 0 is the cancel frame, not a running program. */
-                s_fullbody_program =
-                    (has_value && value > 0) ? (uint8_t)value
-                                             : FULLBODY_PROGRAM_NONE;
             }
         }
 
@@ -653,11 +651,12 @@ static void publish_ha_discovery(void) {
     HA_PUBLISH("button", "stopmotion", "Stop Position Motion");
     HA_PUBLISH("button", "stopmassage", "Stop Massage");
 
-    /* Full-body massage select: intensity levels 1-4 (the legacy program
-     * presets) plus "Stop", which sends level 0 — the intensity-zero cancel
-     * frame (55 40 00 15). Fire-and-forget (bed reports no active preset).
-     * cmd_name == object_id here; set explicitly for symmetry. */
-    e.options_json = "[\"65\",\"66\",\"67\",\"68\",\"0\"]";
+    /* Full-body massage select: programs 1-4 (0x41-0x44, wire bytes 55 41 14
+     * .. 55 44 11). The bed reports no active program and has no cancel
+     * frame; stopping is done with the Stop Massage button (stopmassage),
+     * which zeroes both wave massage sliders. cmd_name == object_id here; set
+     * explicitly for symmetry. */
+    e.options_json = "[\"65\",\"66\",\"67\",\"68\"]";
     e.cmd_name = "fullbodymassage";
     HA_PUBLISH("select", "fullbodymassage", "Full Body Massage Program");
 

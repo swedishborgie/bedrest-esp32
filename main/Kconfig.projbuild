@@ -20,7 +20,7 @@ menu "BedREST Configuration"
         help
             Safety net for hold-to-move commands: if a motion command
             (headup/headdown/footup/footdown or the massage jogs) is not
-            stopped within this window, the firmware force-sends stopmotion /
-            stopmassagemotion. Protects against lost release messages.
+            stopped within this window, the firmware force-sends stopmotion
+            and/or stopmassage. Protects against lost release messages.
 
 endmenu
