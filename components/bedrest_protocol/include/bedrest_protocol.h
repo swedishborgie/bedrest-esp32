@@ -27,6 +27,12 @@ extern "C" {
 #define BED_MASSAGE_MIN 0
 #define BED_MASSAGE_MAX 10   /* headmassage/footmassage (0x55 0x53 / 0x54) */
 
+/* Full-body massage intensity (fullbodymassage, 0x55 0x40 <L>). Level 0
+ * cancels a running program; levels 1-4 double as the legacy bedrest.js
+ * presets. */
+#define BED_FULLBODY_MIN 0
+#define BED_FULLBODY_MAX 10
+
 /** A fixed, argument-less bed command. */
 typedef struct {
     const char *name;

@@ -55,9 +55,10 @@ static void test_fixed_commands(void) {
     const uint8_t want_zg[] = { 0x55, 0x15, 0x40 };
     expect_bytes("zerog", buf, n, want_zg, sizeof(want_zg));
 
-    /* lighttoggle is 2 bytes in the JS source. */
+    /* lighttoggle: 55 5b 00 0e — the bed expects a data byte plus
+     * checksum (XOR of all preceding bytes = 0x55 ^ 0x5b = 0x0e). */
     n = bedrest_encode_fixed("lighttoggle", buf, sizeof(buf));
-    const uint8_t want_lt[] = { 0x55, 0x5B };
+    const uint8_t want_lt[] = { 0x55, 0x5B, 0x00, 0x0E };
     expect_bytes("lighttoggle", buf, n, want_lt, sizeof(want_lt));
 
     /* stopmotion: FF AA. */
@@ -92,10 +93,9 @@ static void test_all_fixed_commands_match_js(void) {
         { "massageheadup",     "553164" },
         { "stopmotion",        "55FFAA" },
         { "stoptimer",         "550001" },
-        { "lighttoggle",       "555B" },
+        { "lighttoggle",       "555B000E" },
         { "zerog",             "551540" },
         { "stopmassage",       "553560" },
-        { "stopmassagemotion", "550055" },
     };
     uint8_t buf[BEDREST_CMD_MAX_LEN];
     for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
@@ -122,7 +122,9 @@ static void test_fixed_edge_cases(void) {
     /* Buffer smaller than the packet -> rejected. */
     assert(bedrest_encode_fixed("flat", buf, 2) == 0);
     /* Exact-size buffer works. */
-    assert(bedrest_encode_fixed("lighttoggle", buf, 2) == 2);
+    assert(bedrest_encode_fixed("lighttoggle", buf, 4) == 4);
+    /* One byte short -> rejected. */
+    assert(bedrest_encode_fixed("lighttoggle", buf, 3) == 0);
 }
 
 /* ---- argument commands ---- */
@@ -146,13 +148,22 @@ static void test_arg_commands(void) {
     const uint8_t want_timer[] = { 0x55, 0x5F, 0x12, 0x34 };
     expect_bytes("lighttimer=0x1234", buf, n, want_timer, sizeof(want_timer));
 
-    /* fullbodymassage: arg at position 1. */
-    n = bedrest_encode_arg("fullbodymassage", 0x41, buf, sizeof(buf));
-    /* Checksum is XOR of all bytes except the trailing one: 0x55 ^ 0x41 = 0x14. */
-    const uint8_t want_fb[] = { 0x55, 0x41, 0x14 };
-    expect_bytes("fullbodymassage=0x41", buf, n, want_fb, sizeof(want_fb));
-    assert(bedrest_encode_arg("fullbodymassage", 0x40, buf, sizeof(buf)) == 0);
-    assert(bedrest_encode_arg("fullbodymassage", 0x45, buf, sizeof(buf)) == 0);
+    /* fullbodymassage: frame 55 40 <L>, intensity in the data slot.
+     * L=1: checksum 0x55 ^ 0x40 ^ 0x01 = 0x14. */
+    n = bedrest_encode_arg("fullbodymassage", 1, buf, sizeof(buf));
+    const uint8_t want_fb[] = { 0x55, 0x40, 0x01, 0x14 };
+    expect_bytes("fullbodymassage=1", buf, n, want_fb, sizeof(want_fb));
+    /* L=0 is the cancel frame: checksum 0x55 ^ 0x40 = 0x15. */
+    n = bedrest_encode_arg("fullbodymassage", 0, buf, sizeof(buf));
+    const uint8_t want_fb_stop[] = { 0x55, 0x40, 0x00, 0x15 };
+    expect_bytes("fullbodymassage=0 (cancel)", buf, n, want_fb_stop,
+                 sizeof(want_fb_stop));
+    /* L=10 max. */
+    n = bedrest_encode_arg("fullbodymassage", 10, buf, sizeof(buf));
+    const uint8_t want_fb_max[] = { 0x55, 0x40, 0x0A, 0x1F };
+    expect_bytes("fullbodymassage=10", buf, n, want_fb_max,
+                 sizeof(want_fb_max));
+    assert(bedrest_encode_arg("fullbodymassage", 11, buf, sizeof(buf)) == 0);
 
     /* Massage levels capped at 10 (0x0a). */
     assert(bedrest_encode_arg("headmassage", 10, buf, sizeof(buf)) == 4);
@@ -233,8 +244,10 @@ static void test_mqtt_decimal_value_conversion(void) {
         { "footmassage", 10 },
         { "lightbrightness", 124 },
         { "lighttimer", 65535 },
-        { "fullbodymassage", 65 },
-        { "fullbodymassage", 68 },
+        { "fullbodymassage", 0 },
+        { "fullbodymassage", 1 },
+        { "fullbodymassage", 4 },
+        { "fullbodymassage", 10 },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         char what[80];
@@ -246,7 +259,7 @@ static void test_mqtt_decimal_value_conversion(void) {
     /* Out-of-range values must be rejected by the encoder. */
     assert(bedrest_encode_arg("headposition", 101, buf, sizeof(buf)) == 0);
     assert(bedrest_encode_arg("footmassage", 11, buf, sizeof(buf)) == 0);
-    assert(bedrest_encode_arg("fullbodymassage", 64, buf, sizeof(buf)) == 0);
+    assert(bedrest_encode_arg("fullbodymassage", 11, buf, sizeof(buf)) == 0);
 }
 
 
@@ -332,13 +345,13 @@ static void test_ha_discovery_select_and_availability(void) {
         .component = "select",
         .object_id = "fullbodymassage",
         .name = "Full Body Massage",
-        .options_json = "[\"65\",\"66\"]",
+        .options_json = "[\"65\",\"66\",\"0\"]",
         .device_id = "bedrest_alice",
         .device_name = "alice Bed",
     };
     size_t n = ha_discovery_config(out, sizeof(out), &e);
     expect_true("select: produced output", n > 0);
-    expect_true("select: options", strstr(out, "\"options\":[\"65\",\"66\"]") != NULL);
+    expect_true("select: options", strstr(out, "\"options\":[\"65\",\"66\",\"0\"]") != NULL);
     /* cmd_tpl (command_template; pl_tpl is not an HA abbreviation and was
      * dropped) holds {"cmd":"fullbodymassage","value":{{ value }}}. */
     expect_true("select: cmd_tpl",

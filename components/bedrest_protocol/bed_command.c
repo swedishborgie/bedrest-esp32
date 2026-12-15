@@ -24,10 +24,9 @@ static const bedrest_fixed_cmd_t FIXED_COMMANDS[] = {
     { "massageheadup",      { 0x55, 0x31, 0x64 }, 3 },
     { "stopmotion",         { 0x55, 0xFF, 0xAA }, 3 },
     { "stoptimer",          { 0x55, 0x00, 0x01 }, 3 },
-    { "lighttoggle",        { 0x55, 0x5B },       2 },
+    { "lighttoggle",        { 0x55, 0x5B, 0x00, 0x0E }, 4 },
     { "zerog",              { 0x55, 0x15, 0x40 }, 3 },
     { "stopmassage",        { 0x55, 0x35, 0x60 }, 3 },
-    { "stopmassagemotion",  { 0x55, 0x00, 0x55 }, 3 },
 };
 
 static const size_t FIXED_COMMAND_COUNT = sizeof(FIXED_COMMANDS) / sizeof(FIXED_COMMANDS[0]);
@@ -40,7 +39,11 @@ static const bedrest_arg_cmd_t ARG_COMMANDS[] = {
     { "footmassage",    0,    0x0a,   2, 1, { 0x55, 0x54, 0x00, 0x00 }, 4 },
     { "lightbrightness", 0,   0x7c,   2, 1, { 0x55, 0x5A, 0x00, 0x00 }, 4 },
     { "lighttimer",     0,    0xFFFF, 2, 2, { 0x55, 0x5F, 0x00, 0x00 }, 4 },
-    { "fullbodymassage", 0x41, 0x44,  1, 1, { 0x55, 0x00, 0x00 },        3 },
+    /* Full-body massage intensity L (0-10): wire frame is 55 40 <L> (the
+     * cmd byte 0x40 is fixed; the intensity rides in the data slot). L=0
+     * cancels a running program, which is why min is 0. Values 1-4 double as
+     * the legacy bedrest.js program presets — see bedrest_protocol.h. */
+    { "fullbodymassage", 0,    0x0a,   2, 1, { 0x55, 0x40, 0x00, 0x00 },  4 },
 };
 
 static const size_t ARG_COMMAND_COUNT = sizeof(ARG_COMMANDS) / sizeof(ARG_COMMANDS[0]);
@@ -48,6 +51,14 @@ static const size_t ARG_COMMAND_COUNT = sizeof(ARG_COMMANDS) / sizeof(ARG_COMMAN
 size_t bedrest_encode_fixed(const char *name, uint8_t *out, size_t out_size) {
     if (name == NULL || out == NULL) {
         return 0;
+    }
+    /* Parameterized commands win on name collision: a command that exists in
+     * both tables must be encoded with its argument, never as a bare fixed
+     * frame (fullbodymassage vs. the legacy stoptimer 55 00 <preset> entry). */
+    for (size_t i = 0; i < ARG_COMMAND_COUNT; i++) {
+        if (strcmp(ARG_COMMANDS[i].name, name) == 0) {
+            return 0;
+        }
     }
     for (size_t i = 0; i < FIXED_COMMAND_COUNT; i++) {
         if (strcmp(FIXED_COMMANDS[i].name, name) == 0) {

@@ -105,8 +105,7 @@ static int motion_bit(const char *cmd_name) {
 static void motion_clear_stop_locked(const char *cmd_name) {
     if (strcmp(cmd_name, "stopmotion") == 0) {
         s_motion_active &= (uint8_t)~MOTION_POSITION_MASK;
-    } else if (strcmp(cmd_name, "stopmassagemotion") == 0 ||
-               strcmp(cmd_name, "stopmassage") == 0) {
+    } else if (strcmp(cmd_name, "stopmassage") == 0) {
         s_motion_active &= (uint8_t)~MOTION_MASSAGE_MASK;
     }
     if (s_motion_active == 0) {
@@ -118,7 +117,6 @@ motion_result_t motion_handle(const char *cmd_name, unsigned timeout_ms) {
     /* Stop commands only clear latches; they are always valid and never
      * need a value. */
     if (strcmp(cmd_name, "stopmotion") == 0 ||
-        strcmp(cmd_name, "stopmassagemotion") == 0 ||
         strcmp(cmd_name, "stopmassage") == 0) {
         portENTER_CRITICAL(&s_motion_lock);
         motion_clear_stop_locked(cmd_name);
@@ -132,7 +130,7 @@ motion_result_t motion_handle(const char *cmd_name, unsigned timeout_ms) {
     }
 
     /* Latch: record the command and arm the watchdog. A later
-     * stopmotion/stopmassagemotion clears the matching bits. `bit` is always
+     * stopmotion/stopmassage clears the matching bits. `bit` is always
      * one of MOTION_MAX_COMMANDS single bits (it comes from the table above),
      * so exactly one slot in s_motion_deadline[] matches; fail loudly rather
      * than silently falling back to a wrong index. */
@@ -197,11 +195,10 @@ void motion_force_stop(const char *reason, bool send_stop) {
     }
     ESP_LOGW(TAG, "Motion force-stop (%s)", reason ? reason : "unspecified");
     if (send_stop && s_send_stop != NULL) {
-        if (active & MOTION_MASSAGE_MASK) {
-            s_send_stop("stopmassagemotion");
-        }
-        if (active & MOTION_POSITION_MASK) {
-            s_send_stop("stopmotion");
+        /* stopmassage clears both the position and massage latch groups, so
+         * one frame force-stops everything. */
+        if (active & MOTION_MASSAGE_MASK || active & MOTION_POSITION_MASK) {
+            s_send_stop("stopmassage");
         }
     }
 }

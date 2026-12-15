@@ -114,7 +114,7 @@ without waiting for the bed to move.
   reject messages with one, so typos fail loudly on `cmd/response`.
 - **Motion commands latch**: `headup`, `headdown`, `footup`, `footdown`,
   `massageheadup/down`, `massagefootup/down` start moving and stay moving
-  until the matching stop (`stopmotion`, `stopmassagemotion`, `stopmassage`).
+  until the matching stop (`stopmotion`, `stopmassage`).
   This mirrors press-and-hold semantics for dashboards.
 - **Safety nets** (both active):
   - a per-command watchdog force-stops motion after `timeout_ms` if given, or
@@ -128,12 +128,20 @@ All commands from the original bedrest are supported:
 
 **Fixed**: `antisnore`, `flat`, `footdown`, `footup`, `headdown`, `headup`,
 `memrecall1-4`, `memsave1-4`, `massagefootdown/up`, `massageheaddown/up`,
-`stopmotion`, `stoptimer`, `lighttoggle`, `zerog`, `stopmassage`,
-`stopmassagemotion`.
+`stopmotion`, `stoptimer`, `lighttoggle`, `zerog`, `stopmassage`.
 
 **Parameterized** (decimal `value`): `headposition` (0–100), `footposition`
 (0–100), `headmassage` (0–10), `footmassage` (0–10), `lightbrightness`
-(0–124), `lighttimer` (0–65535), `fullbodymassage` (65–68).
+(0–124), `lighttimer` (0–65535), `fullbodymassage` (0–10; 1–4 start the
+legacy massage programs, 0 cancels a running program — wire bytes
+`55 40 00 15`).
+
+**Full-body massage cancel**: `stopmassage` also cancels a running full-body
+program by sending `fullbodymassage=0` (the bed has no dedicated cancel
+frame; `stopmotion` et al. were verified ineffective on hardware).
+
+The former massage-motion stop command was removed: it never stopped the
+bed's massage motors on hardware.
 
 ## Development
 
