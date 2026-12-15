@@ -57,6 +57,9 @@ static struct {
     uint16_t conn_handle;
     /** Attribute handle of the characteristic value we write to / subscribe on. */
     uint16_t char_vhandle;
+    /** True when the bed advertises Write (with response) and commands must
+     *  use write-with-response instead of the fire-and-forget variant. */
+    bool char_write_rsp;
     /** Consecutive service-discovery failures on the current connection
      *  (the bed can reject the first READ GROUP right after connecting). */
     int svc_disc_retries;
@@ -142,9 +145,11 @@ static void start_scan(void) {
     }
 }
 
-/** Subscribe for notifications on the bed characteristic. */
+/** Subscribe for notifications on the bed characteristic. NimBLE's public
+ *  register-for-notification writes CCCD (01,00) = notify-only; the bed may
+ *  emit indications instead (README says "indicate"), in which case no
+ *  status frames would ever arrive. */
 static void subscribe_to_bed(uint16_t conn_handle, uint16_t val_handle) {
-    /* Writes (01,00) to the CCCD internally after discovering descriptors. */
     int rc = ble_gattc_register_for_notification(conn_handle, val_handle);
     if (rc != 0) {
         ESP_LOGW(TAG, "Notification registration failed (%d)", rc);
@@ -166,7 +171,20 @@ static int char_disc_cb(uint16_t conn_handle, const struct ble_gatt_error *error
         return 0;
     }
     s_bed.char_vhandle = chr->val_handle;
-    ESP_LOGI(TAG, "Found bed characteristic (value handle %u)", chr->val_handle);
+    ESP_LOGI(TAG, "Found bed characteristic (value handle %u, props 0x%02x)",
+             chr->val_handle, chr->properties);
+    if ((chr->properties & (BLE_GATT_CHR_PROP_NOTIFY | BLE_GATT_CHR_PROP_INDICATE)) == 0) {
+        ESP_LOGW(TAG,
+                 "Characteristic has neither notify nor indicate bit; the bed "
+                 "will not stream status frames over this link");
+    }
+    /* Writes without response are fire-and-forget at the ATT layer: if the
+     * bed's stack does not accept them they vanish silently (the GATT write
+     * still 'succeeds' locally). The bed README documents the characteristic
+     * as accepting write *requests*, so use write-with-response when the
+     * property says Write is supported, and fall back to no-rsp only for
+     * write-no-rsp-only characteristics. */
+    s_bed.char_write_rsp = (chr->properties & BLE_GATT_CHR_PROP_WRITE) != 0;
     subscribe_to_bed(conn_handle, chr->val_handle);
     return 1; /* Stop discovery. */
 }
@@ -342,7 +360,14 @@ esp_err_t bedrest_ble_send(const uint8_t *packet, size_t len) {
     if (!s_bed.connected || s_bed.char_vhandle == 0) {
         return ESP_ERR_INVALID_STATE;
     }
-    /* Write without response to the characteristic value attribute. */
+    /* The reference project's bring-up log used char-write-req and the bed
+     * README says it accepts write requests; a no-rsp write can be silently
+     * dropped by the peripheral even though it succeeds locally. Prefer a
+     * response when supported, fall back to fire-and-forget otherwise. */
+    if (s_bed.char_write_rsp) {
+        return ble_gattc_write_flat(s_bed.conn_handle, s_bed.char_vhandle,
+                                    packet, len, NULL, NULL);
+    }
     return ble_gattc_write_no_rsp_flat(s_bed.conn_handle, s_bed.char_vhandle,
                                        packet, len);
 }
