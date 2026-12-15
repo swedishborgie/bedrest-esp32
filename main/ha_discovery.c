@@ -110,20 +110,24 @@ size_t ha_discovery_config(char *out, size_t out_size,
 
     if (ok) {
         /* One HA device groups every entity of this bed together: the device
-         * id is shared while each entity gets a unique object id. */
-        cJSON *dev = cJSON_AddObjectToObject(root, "dev");
+         * id is shared while each entity gets a unique object id.
+         *
+         * Device keys use the long-form schema. The old short form's plural
+         * "names" was never in HA's DEVICE_ABBREVIATIONS (singular "name"
+         * abbreviates to itself), so HA rejected every config with
+         * "not a valid option ... at 'device.names'" and no entities were
+         * created. Long-form keys are the stable contract going forward. */
+        cJSON *dev = cJSON_AddObjectToObject(root, "device");
         if (dev == NULL) {
             ok = false;
         } else {
             cJSON *ids = cJSON_CreateArray();
-            cJSON *names = cJSON_CreateArray();
-            ok = ids != NULL && names != NULL &&
+            ok = ids != NULL &&
                  cJSON_AddItemToArray(ids, cJSON_CreateString(e->device_id)) &&
-                 cJSON_AddItemToArray(names, cJSON_CreateString(e->device_name)) &&
-                 cJSON_AddItemToObject(dev, "ids", ids) &&
-                 cJSON_AddItemToObject(dev, "names", names) &&
-                 cJSON_AddStringToObject(dev, "mf", "Reverie") &&
-                 cJSON_AddStringToObject(dev, "mdl", "MotionSIGNATURE");
+                 cJSON_AddItemToObject(dev, "identifiers", ids) &&
+                 cJSON_AddStringToObject(dev, "name", e->device_name) &&
+                 cJSON_AddStringToObject(dev, "manufacturer", "Reverie") &&
+                 cJSON_AddStringToObject(dev, "model", "MotionSIGNATURE");
         }
         char uniq[96];
         ok = ok && fmt_or_fail(uniq, sizeof(uniq), "%s_%s", e->device_id,

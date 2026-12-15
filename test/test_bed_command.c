@@ -271,7 +271,13 @@ static void test_ha_discovery_number(void) {
     expect_true("number: command topic", strstr(out, "\"cmd_t\":\"~/cmd\"") != NULL);
     expect_true("number: state topic", strstr(out, "\"stat_t\":\"~/state/head_pos\"") != NULL);
     expect_true("number: range", strstr(out, "\"min\":0,\"max\":100") != NULL);
-    expect_true("number: device id", strstr(out, "\"ids\":[\"bedrest_alice\"]") != NULL);
+    expect_true("number: device id",
+                strstr(out, "\"identifiers\":[\"bedrest_alice\"]") != NULL);
+    /* HA 2023.4+ dropped the short-form plural device "names": configs with
+     * it are rejected outright and no entities appear. */
+    expect_true("number: device name",
+                strstr(out, "\"name\":\"alice Bed\"") != NULL);
+    expect_true("number: no plural names", strstr(out, "\"names\"") == NULL);
     expect_true("number: unique id", strstr(out, "\"uniq_id\":\"bedrest_alice_head_position\"") != NULL);
 
     /* Missing attr must fail. */
@@ -372,10 +378,10 @@ static void test_ha_discovery_escaping(void) {
         expect_true("escape: name round-trips",
                     cJSON_IsString(name) &&
                     strcmp(name->valuestring, e.name) == 0);
-        const cJSON *dev = cJSON_GetObjectItemCaseSensitive(doc, "dev");
-        expect_true("escape: dev present", dev != NULL);
+        const cJSON *dev = cJSON_GetObjectItemCaseSensitive(doc, "device");
+        expect_true("escape: device present", dev != NULL);
         if (dev != NULL) {
-            const cJSON *ids = cJSON_GetObjectItemCaseSensitive(dev, "ids");
+            const cJSON *ids = cJSON_GetObjectItemCaseSensitive(dev, "identifiers");
             expect_true("escape: ids round-trip",
                         cJSON_IsArray(ids) && cJSON_GetArraySize(ids) == 1 &&
                         strcmp(cJSON_GetArrayItem(ids, 0)->valuestring,
