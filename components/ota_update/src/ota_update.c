@@ -222,17 +222,15 @@ static esp_err_t ota_http_get(char *buf, size_t buf_size, const char *url) {
         return ESP_FAIL;
     }
     int n = esp_http_client_read_response(client, buf, (int)buf_size - 1);
-    /* A body that fills the buffer exactly would leave buf unterminated; if
-     * we hit the cap, try one more read to see whether the document ended
-     * or we truncated it (truncated JSON must fail parse loudly). */
-    bool maybe_truncated = (n == (int)buf_size - 1);
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
     if (n <= 0) {
         return ESP_FAIL;
     }
-    if (maybe_truncated && n >= (int)buf_size - 1) {
-        /* read_response already stopped at the cap; treat as truncation. */
+    /* read_response stops at the cap without NUL-terminating, so a body of
+     * exactly buf_size - 1 bytes is indistinguishable from a truncated one.
+     * Fail closed rather than parse a document we can't prove is complete. */
+    if (n >= (int)buf_size - 1) {
         ESP_LOGW(TAG, "Response exceeded %d bytes; refusing to parse", n);
         return ESP_FAIL;
     }

@@ -2,6 +2,7 @@
  * Pure version comparison for OTA release tags. No ESP-IDF dependencies, so
  * the host unit tests can compile this file directly.
  */
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -16,19 +17,27 @@ bool bedrest_ota_parse_version(const char *s, uint32_t *major, uint32_t *minor,
     if (*s == 'v' || *s == 'V') {
         s++;
     }
+    /* strtoul clamps at ULONG_MAX and sets ERANGE on overflow; reject that
+     * loudly instead of silently accepting ULONG_MAX as a version number.
+     * (On ILP32 targets ULONG_MAX == UINT32_MAX, so ERANGE alone catches
+     * every out-of-range component; the explicit bound below also covers
+     * 64-bit hosts where a value like 5000000000 fits in unsigned long.) */
     char *e;
+    errno = 0;
     unsigned long a = strtoul(s, &e, 10);
-    if (e == s || *e != '.') {
+    if (e == s || *e != '.' || errno == ERANGE) {
         return false;
     }
     s = e + 1;
+    errno = 0;
     unsigned long b = strtoul(s, &e, 10);
-    if (e == s || *e != '.') {
+    if (e == s || *e != '.' || errno == ERANGE) {
         return false;
     }
     s = e + 1;
+    errno = 0;
     unsigned long c = strtoul(s, &e, 10);
-    if (e == s || *e != '\0') {
+    if (e == s || *e != '\0' || errno == ERANGE) {
         return false;
     }
     if (a > 0xFFFFFFFFUL || b > 0xFFFFFFFFUL || c > 0xFFFFFFFFUL) {

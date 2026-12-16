@@ -140,15 +140,24 @@ static void on_bed_link(bool connected, void *ctx) {
 /* ---- service lifecycle (config-apply aware) ---- */
 
 /** MQTT client handle for teardown on config change. Kept here (not in
- *  mqtt_service) so main owns the full restart sequence. */
+ *  mqtt_service) so main owns the full restart sequence. Guarded by
+ *  s_mqtt_client_lock against the MQTT event task clearing it during a
+ *  concurrent disconnect. */
 static esp_mqtt_client_handle_t s_mqtt_client;
+static portMUX_TYPE s_mqtt_client_lock = portMUX_INITIALIZER_UNLOCKED;
+/** Set while start_services_task is running (including its retry loop), so
+ *  on_config_saved() never spawns a second instance that would race the
+ *  first over s_cfg and the mqtt_service state. */
+static volatile bool s_services_running;
 /** True once bedrest_ble_start() has run; NimBLE can only be initialized
  *  once per boot, so a BLE-only config change cannot be applied live and we
  *  reboot instead (see apply_config). */
 static bool s_ble_started;
 
 static void mqtt_client_captured(esp_mqtt_client_handle_t client) {
+    portENTER_CRITICAL(&s_mqtt_client_lock);
     s_mqtt_client = client;
+    portEXIT_CRITICAL(&s_mqtt_client_lock);
 }
 
 /** One-time wiring: hand the MQTT client handle to main so a config change
@@ -167,6 +176,17 @@ static void wire_mqtt_client_capture(void) {
  *  the config web UI stays reachable throughout, which is how the user fixes
  *  it without serial access. */
 static void start_services_task(void *arg) {
+    if (s_services_running) {
+        /* A services task is already up (or still retrying): a second one
+         * would race it over s_cfg and the mqtt_service state. The running
+         * task re-reads s_cfg on every retry, so a config change made while
+         * it retries is picked up anyway. */
+        ESP_LOGI(TAG, "Services task already running; ignoring restart request"
+                 " (new config applies on its next retry or at reboot)");
+        vTaskDelete(NULL);
+        return;
+    }
+    s_services_running = true;
     wire_mqtt_client_capture();
     while (!mqtt_service_start(s_cfg.label, s_cfg.mqtt_uri, s_cfg.mqtt_user,
                                s_cfg.mqtt_pass)) {
@@ -177,6 +197,7 @@ static void start_services_task(void *arg) {
     uint8_t mac[BEDREST_MAC_BYTES];
     if (!bedrest_config_mac_bytes(&s_cfg, mac)) {
         ESP_LOGE(TAG, "Invalid bed MAC: '%s'", s_cfg.bed_mac);
+        s_services_running = false;
         vTaskDelete(NULL);
         return;
     }
@@ -195,6 +216,7 @@ static void start_services_task(void *arg) {
 
     ESP_LOGI(TAG, "BedREST %s (%s) up for bed '%s'",
              BEDREST_FIRMWARE_VERSION, BEDREST_GIT_COMMIT, s_cfg.label);
+    s_services_running = false;
     vTaskDelete(NULL);
 }
 
@@ -231,10 +253,13 @@ static void on_config_saved(void) {
         /* Tear down MQTT so start_services_task rebuilds it from s_cfg.
          * BLE stays up when only MQTT changed; when the bed MAC changed we
          * would have rebooted above. */
-        if (s_mqtt_client != NULL) {
-            esp_mqtt_client_stop(s_mqtt_client);
-            esp_mqtt_client_destroy(s_mqtt_client);
-            s_mqtt_client = NULL;
+        portENTER_CRITICAL(&s_mqtt_client_lock);
+        esp_mqtt_client_handle_t client = s_mqtt_client;
+        s_mqtt_client = NULL;
+        portEXIT_CRITICAL(&s_mqtt_client_lock);
+        if (client != NULL) {
+            esp_mqtt_client_stop(client);
+            esp_mqtt_client_destroy(client);
         }
     }
 

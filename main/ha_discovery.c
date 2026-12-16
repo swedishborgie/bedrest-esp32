@@ -104,9 +104,17 @@ size_t ha_discovery_config(char *out, size_t out_size,
              * special in JSON) and HA unescapes them back. Key must be
              * cmd_tpl (command_template): pl_tpl is not an HA abbreviation,
              * so it was dropped and HA sent bare option strings. */
-            ok = cJSON_AddStringToObject(root, "cmd_t", "~/cmd") &&
-                 cJSON_AddItemToObject(root, "options", options) &&
-                 cJSON_AddStringToObject(root, "cmd_tpl", tpl);
+            bool cmd_t_ok = cJSON_AddStringToObject(root, "cmd_t", "~/cmd") != NULL;
+            bool tpl_ok = cJSON_AddStringToObject(root, "cmd_tpl", tpl) != NULL;
+            if (cmd_t_ok && tpl_ok) {
+                /* Hand ownership to root only once everything else is in
+                 * place: a failure before this point would otherwise leave
+                 * `options` attached to nothing and leak it. */
+                ok = cJSON_AddItemToObject(root, "options", options);
+            } else {
+                cJSON_Delete(options);
+                ok = false;
+            }
         }
     } else if (ok && strcmp(e->component, "text_sensor") == 0) {
         /* Verbatim state topic; the firmware publishes plain strings.

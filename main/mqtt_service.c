@@ -222,9 +222,12 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
             mqtt_publish_cmd_response("?", false, "payload too large");
             break;
         }
-        if (ev->current_data_offset != 0 || ev->data_len < ev->total_data_len) {
-            /* Fragmented delivery: not reassembled (see above), so the
-             * message simply never parses. Log once per stray chunk. */
+        if (ev->current_data_offset != 0 ||
+            ev->data_len != ev->total_data_len) {
+            /* Fragmented (or otherwise inconsistent) delivery: not
+             * reassembled (see above), so the message simply never parses.
+             * data_len must equal total_data_len exactly, so the copy below
+             * can never write past the payload it validated. */
             ESP_LOGW(TAG, "Ignoring fragmented MQTT command (%d of %d bytes)",
                      ev->data_len, ev->total_data_len);
             break;

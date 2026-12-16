@@ -638,6 +638,29 @@ static void test_ota_version_compare(void) {
     /* Two-digit components must not confuse the parser. */
     expect_true("ota: 0.10 > 0.9",
                 bedrest_ota_compare_versions("0.9.0", "0.10.0") < 0);
+
+    /* Components beyond uint32 must be rejected, not silently accepted or
+     * clamped: strtoul saturates at ULONG_MAX with ERANGE on 32-bit targets
+     * (ESP32-S3 is ILP32), while on LP64 hosts such values parse fine and
+     * are caught by the explicit bound instead. Either way the parser must
+     * refuse them, or a tag like this would masquerade as a huge version
+     * and trigger a bogus update. */
+    uint32_t maj = 12345, min = 0, pat = 0;
+    expect_true("ota: overflowing major rejected",
+                !bedrest_ota_parse_version("99999999999.1.0", &maj, &min, &pat));
+    expect_true("ota: overflowing minor rejected",
+                !bedrest_ota_parse_version("1.99999999999.0", &maj, &min, &pat));
+    expect_true("ota: overflowing patch rejected",
+                !bedrest_ota_parse_version("1.0.99999999999", &maj, &min, &pat));
+    expect_true("ota: just-over-uint32 major rejected",
+                !bedrest_ota_parse_version("4294967296.0.0", &maj, &min, &pat));
+    /* Values that do fit must still parse (guards against over-rejection). */
+    expect_true("ota: UINT32_MAX component parses",
+                bedrest_ota_parse_version("4294967295.0.1", &maj, &min, &pat) &&
+                maj == 4294967295u);
+    /* An overflowing tag must never read as newer than the firmware. */
+    expect_true("ota: overflowing tag never triggers update",
+                bedrest_ota_compare_versions("0.1.0", "99999999999.0.0") > 0);
 }
 
 int main(void) {
