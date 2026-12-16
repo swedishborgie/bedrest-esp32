@@ -11,8 +11,8 @@
 #include <string.h>
 
 #include "esp_log.h"
-#include "cJSON.h"
 
+#include "bedrest_command_parse.h"
 #include "bedrest_protocol.h"
 #include "ble_bed.h"
 #include "motion_control.h"
@@ -67,18 +67,31 @@ void mqtt_commands_watchdog_stopped(const char *reason) {
 
 /* ---- command dispatch ---- */
 
-/** True if `name` is exactly one of our fixed or parameterized commands. */
-static bool bedrest_is_known_command(const char *name) {
-    size_t argc = bedrest_arg_cmd_count();
-    for (size_t i = 0; i < argc; i++) {
-        if (strcmp(bedrest_arg_cmd_at(i)->name, name) == 0) {
-            return true;
-        }
+/** Map a structural parse error to the user-facing response text. The
+ *  timeout message is formatted into `err_buf` (owned by the caller). */
+static const char *parse_err_text(bedrest_parse_err_t err, char *err_buf,
+                                  size_t err_buf_size) {
+    switch (err) {
+    case BEDREST_CMD_PARSE_OK:
+        return NULL;
+    case BEDREST_CMD_PARSE_INVALID_JSON:
+        return "invalid json";
+    case BEDREST_CMD_PARSE_MISSING_CMD:
+        return "missing 'cmd'";
+    case BEDREST_CMD_PARSE_VALUE_RANGE:
+        return "value out of range";
+    case BEDREST_CMD_PARSE_VALUE_NOT_DECIMAL:
+        return "value must be a decimal integer";
+    case BEDREST_CMD_PARSE_VALUE_NOT_NUMBER:
+        return "value must be a number";
+    case BEDREST_CMD_PARSE_TIMEOUT_RANGE:
+        bedrest_fmt_or_fail(err_buf, err_buf_size,
+                            "timeout_ms out of range (%u-%u)",
+                            (unsigned)MOTION_TIMEOUT_MIN_MS,
+                            (unsigned)MOTION_TIMEOUT_MAX_MS);
+        return err_buf;
     }
-    /* Fixed commands: encode_fixed() returns 0 for unknown names. Any
-     * scratch buffer >= the longest fixed command works; use CMD_MAX_LEN. */
-    uint8_t scratch[CMD_MAX_LEN];
-    return bedrest_encode_fixed(name, scratch, sizeof(scratch)) > 0;
+    return "invalid command"; /* defensive; enum is exhaustive above */
 }
 
 /**
@@ -92,79 +105,27 @@ static bool bedrest_is_known_command(const char *name) {
  * on rejection so a bad publisher is diagnosable from serial.
  */
 void mqtt_dispatch_command(char *json) {
-    cJSON *root = cJSON_Parse(json);
-    if (root == NULL && bedrest_is_known_command(json)) {
-        /* Bare command name: rewrite the buffer in place to the JSON form
-         * the parser expects. Safe: `name` just matched a table entry, and
-         * all table names are short alphanumeric identifiers. */
-        char wrapped[32 + sizeof("{\"cmd\":\"\"}")];
-        snprintf(wrapped, sizeof(wrapped), "{\"cmd\":\"%s\"}", json);
-        strlcpy(json, wrapped, CMD_MAX_LEN);
-        root = cJSON_Parse(json);
-    }
-    if (root == NULL) {
-        /* Log the pre-rewrite buffer for a truthful rejection message. */
-        ESP_LOGW(TAG, "Rejected command payload: '%s'", json);
-        mqtt_publish_cmd_response("?", false, "invalid json");
-        return;
-    }
-
+    bedrest_command_req_t req;
     /* Sized from the widest timeout bounds text; lives for the whole handler
      * so `err` can point into it safely. */
     char err_buf[sizeof("timeout_ms out of range (") + 10 + 1 + 10 + 2];
 
-    const char *err = NULL;
-    cJSON *cmd = cJSON_GetObjectItemCaseSensitive(root, "cmd");
-    if (!cJSON_IsString(cmd) || cmd->valuestring[0] == '\0') {
-        err = "missing 'cmd'";
+    bedrest_parse_err_t perr = bedrest_parse_command(
+        json, CMD_MAX_LEN, MOTION_TIMEOUT_MIN_MS, MOTION_TIMEOUT_MAX_MS, &req);
+    if (perr != BEDREST_CMD_PARSE_OK) {
+        const char *err = parse_err_text(perr, err_buf, sizeof(err_buf));
+        /* Log the payload for a truthful rejection message. */
+        ESP_LOGW(TAG, "Rejected command payload: '%s'", json);
+        mqtt_publish_cmd_response("?", false, err);
+        return;
     }
 
-    if (err == NULL) {
-        const char *cmd_name = cmd->valuestring;
-
-        /* Optional decimal parameter. */
-        bool has_value = false;
-        uint32_t value = 0;
-        cJSON *val = cJSON_GetObjectItemCaseSensitive(root, "value");
-        if (val != NULL) {
-            if (cJSON_IsNumber(val)) {
-                double d = val->valuedouble;
-                if (d < 0 || d > 0xFFFFFFFFu || d != (double)(uint32_t)d) {
-                    err = "value out of range";
-                } else {
-                    value = (uint32_t)d;
-                    has_value = true;
-                }
-            } else if (cJSON_IsString(val)) {
-                /* Accept numeric strings (HA templates sometimes emit these),
-                 * decimal only — hex is intentionally not supported. */
-                char *end = NULL;
-                unsigned long v = strtoul(val->valuestring, &end, 10);
-                if (end == val->valuestring || *end != '\0' || v > 0xFFFFFFFFu) {
-                    err = "value must be a decimal integer";
-                } else {
-                    value = (uint32_t)v;
-                    has_value = true;
-                }
-            } else {
-                err = "value must be a number";
-            }
-        }
-
-        /* Optional motion timeout for hold-to-move commands. */
-        unsigned timeout_ms = 0;
-        cJSON *to = cJSON_GetObjectItemCaseSensitive(root, "timeout_ms");
-        if (to != NULL && cJSON_IsNumber(to) &&
-            to->valuedouble >= MOTION_TIMEOUT_MIN_MS &&
-            to->valuedouble <= MOTION_TIMEOUT_MAX_MS) {
-            timeout_ms = (unsigned)to->valuedouble;
-        } else if (to != NULL) {
-            bedrest_fmt_or_fail(err_buf, sizeof(err_buf),
-                                "timeout_ms out of range (%u-%u)",
-                                (unsigned)MOTION_TIMEOUT_MIN_MS,
-                                (unsigned)MOTION_TIMEOUT_MAX_MS);
-            err = err_buf;
-        }
+    {
+        const char *cmd_name = req.cmd_name;
+        bool has_value = req.has_value;
+        uint32_t value = req.value;
+        unsigned timeout_ms = req.timeout_ms;
+        const char *err = NULL;
 
         /* Stop commands only clear latches; they are always valid and never
          * need a value. Handled here so the whole command surface lives in
@@ -190,12 +151,10 @@ void mqtt_dispatch_command(char *json) {
                     esp_err_t first = head_err != ESP_OK ? head_err : foot_err;
                     mqtt_publish_cmd_response(cmd_name, false,
                                               esp_err_to_name(first));
-                    cJSON_Delete(root);
                     return;
                 }
             }
             mqtt_publish_cmd_response(cmd_name, true, NULL);
-            cJSON_Delete(root);
             return;
         }
 
@@ -206,7 +165,6 @@ void mqtt_dispatch_command(char *json) {
             (strcmp(cmd_name, "check_update") == 0 ||
              strcmp(cmd_name, "install_update") == 0)) {
             mqtt_ota_handle_command(cmd_name);
-            cJSON_Delete(root);
             return;
         }
 
@@ -248,16 +206,10 @@ void mqtt_dispatch_command(char *json) {
         }
 
         if (err != NULL) {
-            ESP_LOGW(TAG, "Command rejected: %s (%s)",
-                     cJSON_IsString(cmd) ? cmd->valuestring : "?", err);
-            mqtt_publish_cmd_response(cJSON_IsString(cmd) ? cmd->valuestring : "?",
-                                      false, err);
+            ESP_LOGW(TAG, "Command rejected: %s (%s)", cmd_name, err);
+            mqtt_publish_cmd_response(cmd_name, false, err);
         } else {
             mqtt_publish_cmd_response(cmd_name, true, NULL);
         }
-    } else {
-        mqtt_publish_cmd_response("?", false, err);
     }
-
-    cJSON_Delete(root);
 }

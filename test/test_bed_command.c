@@ -14,6 +14,7 @@
 
 #include <inttypes.h>
 
+#include "bedrest_command_parse.h"
 #include "bedrest_protocol.h"
 #include "cJSON.h"
 #include "ha_discovery.h"
@@ -466,6 +467,152 @@ static void test_ha_discovery_escaping(void) {
                 ha_discovery_config(out, sizeof(out), &e) == 0);
 }
 
+/* ---- command request parsing (components/bedrest_protocol/command_parse.c) ---- */
+
+#define PARSE_MIN_MS 200u
+#define PARSE_MAX_MS 120000u
+
+/** Run one parse case; `payload` is copied so callers can pass literals. */
+static bedrest_parse_err_t parse_one(const char *payload, size_t buf_size,
+                                     bedrest_command_req_t *req) {
+    char buf[256];
+    assert(strlen(payload) < sizeof(buf));
+    memcpy(buf, payload, strlen(payload) + 1);
+    (void)buf_size;
+    return bedrest_parse_command(buf, sizeof(buf), PARSE_MIN_MS, PARSE_MAX_MS,
+                                 req);
+}
+
+static void test_parse_ok_forms(void) {
+    bedrest_command_req_t req;
+
+    /* Bare command name: rewritten in place into JSON form. */
+    expect_true("parse: bare flat", parse_one("flat", 0, &req) == BEDREST_CMD_PARSE_OK);
+    expect_true("parse: bare name result",
+                strcmp(req.cmd_name, "flat") == 0);
+    expect_true("parse: bare name no value", !req.has_value);
+    expect_true("parse: bare name no timeout", req.timeout_ms == 0);
+
+    /* Bare parameterized command (known via the arg table). */
+    expect_true("parse: bare headposition",
+                parse_one("headposition", 0, &req) == BEDREST_CMD_PARSE_OK);
+    expect_true("parse: bare arg name result",
+                strcmp(req.cmd_name, "headposition") == 0);
+
+    /* Plain JSON object. */
+    expect_true("parse: plain json",
+                parse_one("{\"cmd\":\"zerog\"}", 0, &req) == BEDREST_CMD_PARSE_OK);
+    expect_true("parse: plain json name",
+                strcmp(req.cmd_name, "zerog") == 0);
+
+    /* Value as number and as decimal string. */
+    expect_true("parse: numeric value",
+                parse_one("{\"cmd\":\"headposition\",\"value\":50}", 0, &req) ==
+                    BEDREST_CMD_PARSE_OK);
+    expect_true("parse: numeric value result",
+                req.has_value && req.value == 50);
+    expect_true("parse: string value",
+                parse_one("{\"cmd\":\"headposition\",\"value\":\"100\"}", 0, &req) ==
+                    BEDREST_CMD_PARSE_OK);
+    expect_true("parse: string value result",
+                req.has_value && req.value == 100);
+
+    /* Timeout accepted inside the window. */
+    expect_true("parse: timeout ok",
+                parse_one("{\"cmd\":\"headup\",\"timeout_ms\":3000}", 0, &req) ==
+                    BEDREST_CMD_PARSE_OK);
+    expect_true("parse: timeout result", req.timeout_ms == 3000);
+
+    /* All three members at once. */
+    expect_true("parse: full form",
+                parse_one("{\"cmd\":\"headup\",\"value\":1,\"timeout_ms\":200}",
+                          0, &req) == BEDREST_CMD_PARSE_OK);
+
+    /* Boundary values. */
+    expect_true("parse: value 0",
+                parse_one("{\"cmd\":\"headposition\",\"value\":0}", 0, &req) ==
+                    BEDREST_CMD_PARSE_OK);
+    expect_true("parse: uint32 max",
+                parse_one("{\"cmd\":\"lighttimer\",\"value\":4294967295}", 0,
+                          &req) == BEDREST_CMD_PARSE_OK);
+    expect_true("parse: timeout min boundary",
+                parse_one("{\"cmd\":\"headup\",\"timeout_ms\":200}", 0, &req) ==
+                    BEDREST_CMD_PARSE_OK);
+    expect_true("parse: timeout max boundary",
+                parse_one("{\"cmd\":\"headup\",\"timeout_ms\":120000}", 0, &req) ==
+                    BEDREST_CMD_PARSE_OK);
+}
+
+static void test_parse_rejects(void) {
+    bedrest_command_req_t req;
+
+    expect_true("parse: garbage rejected",
+                parse_one("not json at all", 0, &req) ==
+                    BEDREST_CMD_PARSE_INVALID_JSON);
+    expect_true("parse: unknown bare name rejected",
+                parse_one("nosuchcommand", 0, &req) ==
+                    BEDREST_CMD_PARSE_INVALID_JSON);
+    expect_true("parse: json without cmd rejected",
+                parse_one("{\"value\":5}", 0, &req) ==
+                    BEDREST_CMD_PARSE_MISSING_CMD);
+    expect_true("parse: empty cmd rejected",
+                parse_one("{\"cmd\":\"\"}", 0, &req) ==
+                    BEDREST_CMD_PARSE_MISSING_CMD);
+
+    /* Value range / type errors. */
+    expect_true("parse: fractional value rejected",
+                parse_one("{\"cmd\":\"headposition\",\"value\":1.5}", 0, &req) ==
+                    BEDREST_CMD_PARSE_VALUE_RANGE);
+    expect_true("parse: negative value rejected",
+                parse_one("{\"cmd\":\"headposition\",\"value\":-1}", 0, &req) ==
+                    BEDREST_CMD_PARSE_VALUE_RANGE);
+    expect_true("parse: over-uint32 value rejected",
+                parse_one("{\"cmd\":\"lighttimer\",\"value\":4294967296}", 0,
+                          &req) == BEDREST_CMD_PARSE_VALUE_RANGE);
+    expect_true("parse: hex string rejected",
+                parse_one("{\"cmd\":\"headposition\",\"value\":\"0x10\"}", 0,
+                          &req) == BEDREST_CMD_PARSE_VALUE_NOT_DECIMAL);
+    /* Regression: strtoul wraps on 32-bit targets; huge values must be
+     * rejected rather than aliasing to a valid small one (they did before
+     * the strtoull fix). Both the quoted and unquoted forms are covered:
+     * cJSON parses bare integers as doubles, so the numeric literal takes
+     * the VALUE_RANGE path instead. */
+    expect_true("parse: wrap-around string rejected",
+                parse_one("{\"cmd\":\"headposition\",\"value\":"
+                          "\"18446744073709551616\"}", 0, &req) ==
+                    BEDREST_CMD_PARSE_VALUE_NOT_DECIMAL);
+    expect_true("parse: wrap-around number rejected",
+                parse_one("{\"cmd\":\"headposition\",\"value\":"
+                          "18446744073709551616}", 0, &req) ==
+                    BEDREST_CMD_PARSE_VALUE_RANGE);
+    expect_true("parse: empty string value rejected",
+                parse_one("{\"cmd\":\"headposition\",\"value\":\"\"}", 0, &req) ==
+                    BEDREST_CMD_PARSE_VALUE_NOT_DECIMAL);
+    expect_true("parse: bool value rejected",
+                parse_one("{\"cmd\":\"headposition\",\"value\":true}", 0, &req) ==
+                    BEDREST_CMD_PARSE_VALUE_NOT_NUMBER);
+
+    /* Timeout window errors. */
+    expect_true("parse: timeout below min rejected",
+                parse_one("{\"cmd\":\"headup\",\"timeout_ms\":199}", 0, &req) ==
+                    BEDREST_CMD_PARSE_TIMEOUT_RANGE);
+    expect_true("parse: timeout above max rejected",
+                parse_one("{\"cmd\":\"headup\",\"timeout_ms\":120001}", 0, &req) ==
+                    BEDREST_CMD_PARSE_TIMEOUT_RANGE);
+    expect_true("parse: non-numeric timeout rejected",
+                parse_one("{\"cmd\":\"headup\",\"timeout_ms\":\"3s\"}", 0, &req) ==
+                    BEDREST_CMD_PARSE_TIMEOUT_RANGE);
+
+    /* NULL guards. */
+    bedrest_command_req_t r2;
+    expect_true("parse: NULL buf rejected",
+                bedrest_parse_command(NULL, 64, PARSE_MIN_MS, PARSE_MAX_MS, &r2) ==
+                    BEDREST_CMD_PARSE_INVALID_JSON);
+    expect_true("parse: NULL out rejected",
+                bedrest_parse_command("flat", 64, PARSE_MIN_MS, PARSE_MAX_MS,
+                                      NULL) == BEDREST_CMD_PARSE_INVALID_JSON);
+}
+
 /* ---- OTA version comparison (pure function from ota_update component) ---- */
 static void test_ota_version_compare(void) {
     /* Linked from components/ota_update/src/version_compare.c (pure C). */
@@ -506,6 +653,8 @@ int main(void) {
     test_ha_discovery_select_and_availability();
     test_ha_discovery_escaping();
     test_ota_version_compare();
+    test_parse_ok_forms();
+    test_parse_rejects();
     if (g_failures) {
         printf("%d test failure(s).\n", g_failures);
         return 1;

@@ -11,6 +11,7 @@ test:
 	cc -Wall -Wextra -Werror -I components/bedrest_protocol/include -I main \
 		-I components/ota_update/include -I test/vendor/cjson \
 		test/test_bed_command.c components/bedrest_protocol/bed_command.c \
+		components/bedrest_protocol/command_parse.c \
 		components/ota_update/src/version_compare.c \
 		main/ha_discovery.c test/vendor/cjson/cJSON.c \
 		-o /tmp/test_bed_command
