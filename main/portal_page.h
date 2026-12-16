@@ -3,7 +3,7 @@
  *
  * Plain string-literal concatenation (no escaping needed: the page contains
  * no double quotes that would break C string literals — every attribute uses
- * single quotes). Kept separate from portal_http.c so UI tweaks don't churn
+ * single quotes). Kept separate from portal.c so UI tweaks don't churn
  * the request-handling code.
  */
 #pragma once

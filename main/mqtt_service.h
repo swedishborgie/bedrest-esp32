@@ -1,11 +1,11 @@
 /**
- * MQTT service: topics, client lifecycle, command dispatch and state
- * publication for BedREST.
+ * MQTT service: topics, client lifecycle and state publication for BedREST.
  *
  * Owns the esp-mqtt client handle, all `bedrest/<label>/...` topic buffers,
- * retained-state publishing helpers, the command JSON handler (including OTA
- * command routing and motion latching), the OTA progress sensors, the motion
- * watchdog wiring and the Home Assistant discovery announcement.
+ * retained-state publishing helpers and the motion watchdog wiring. Command
+ * dispatch lives in mqtt_commands.c, OTA command handling in mqtt_ota.c and
+ * the HA discovery announcement in ha_discovery_publish.c (all sharing state
+ * through the private mqtt_int.h).
  *
  * main.c keeps only boot orchestration (config load, WiFi STA retry/portal
  * fallback, BLE start) plus the BLE callbacks, which forward here.
