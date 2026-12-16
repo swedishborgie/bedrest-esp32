@@ -57,6 +57,8 @@ access point:
 3. Fill in the form: WiFi network (scanned list or typed manually), WiFi
    password, MQTT broker URI/credentials, **bed MAC address** (printed on /
    documented with the bed controller), and a bed label (e.g. `alice`).
+   Optionally set a **firmware update server URL** (+ read-only token for a
+   private repo) to enable over-the-air updates — see **Firmware Updates**.
 4. Tap **Save & reboot**. The setup AP is torn down and the device connects
    to your network, then to the MQTT broker and the bed over BLE.
 
@@ -68,23 +70,36 @@ below).
 
 - **Portal doesn't appear**: join `bedrest-setup-xxxxxx` manually and browse
   to <http://192.168.4.1/> directly. Some desktop browsers don't auto-popup.
-- **Wrong WiFi password saved**: after 5 failed connect attempts the device
-  automatically falls back to the setup portal again.
+- **Wrong WiFi password saved**: after 5 failed initial-connection attempts
+  the device falls back to the setup portal. (Once it has connected at least
+  once, a disconnect is treated as a transient AP outage and retried
+  indefinitely instead.)
 - **Re-run setup from scratch**: flashing alone keeps the stored config; to
   wipe it, run `esptool.py --chip esp32s3 --port /dev/ttyACM0 erase_flash`
   (or `make erase-flash` with the container tooling), then flash again.
 - **Watch the logs**: `make monitor FLASH_DEVICE=/dev/ttyACM0` (or
   `screen /dev/ttyACM0 115200`) shows WiFi/MQTT/BLE connection state.
+- **Reconfigure later without reflashing**: the same setup form is served on
+  the device's LAN address(es) at all times, even after provisioning. Saves
+  apply live (STA reconnect / MQTT restart); only a bed-MAC or label change
+  triggers a reboot.
 
 ## Architecture
 
-- **BLE**: Connects to one bed via NimBLE (ESP-IDF), subscribes for status
-  notifications, sends commands via write-without-response.
+- **BLE**: Connects to one bed via NimBLE (ESP-IDF) as central. Status is
+  streamed on the characteristic's advertised subscription style — this bed
+  uses *indications*, and the firmware subscribes per advertised property so
+  either works. Commands are sent write-with-response when the characteristic
+  advertises WRITE, falling back to write-without-response.
 - **MQTT**: Publishes retained per-attribute state, a combined status JSON,
   availability (with last will), and Home Assistant discovery configs; accepts
   commands on `bedrest/<label>/cmd` and reports results on
   `bedrest/<label>/cmd/response`. Motion commands latch with a watchdog and
   position-limit auto-stop for safety.
+- **OTA**: Pulls release assets from a self-hosted Gitea over HTTPS (server
+  URL + optional token configured via the portal, fixed in NVS — MQTT can
+  only trigger check/install, never point at an arbitrary URL). Uses
+  `esp_https_ota` with bootloader rollback on failed verification.
 - **WiFi**: STA mode. Credentials are configured at runtime via a captive
   portal (see above) and stored in NVS — nothing sensitive is compiled in.
 
@@ -104,6 +119,9 @@ without waiting for the bed to move.
 | `bedrest/<label>/state/head_massage` | ESP32 → broker | bare number 0–10 (retained) |
 | `bedrest/<label>/state/foot_massage` | ESP32 → broker | bare number 0–10 (retained) |
 | `bedrest/<label>/status` | ESP32 → broker | combined JSON snapshot, e.g. `{"head_pos":50,"foot_pos":80,"head_massage":0,"foot_massage":0}` (retained) |
+| `bedrest/<label>/state/firmware_version` | ESP32 → broker | running firmware version string (retained; republished on connect) |
+| `bedrest/<label>/state/latest_version` | ESP32 → broker | newest release tag seen by the last update check (retained) |
+| `bedrest/<label>/state/ota_progress` | ESP32 → broker | install progress percentage, published while updating (retained) |
 | `bedrest/<label>/availability` | ESP32 → broker | `online` / `offline` (retained; also set as the MQTT last will) |
 
 ### Command semantics
@@ -147,6 +165,11 @@ started from the physical remote or before a reboot).
 The former massage-motion stop command was removed: it never stopped the
 bed's massage motors on hardware.
 
+**Update management**: `check_update` and `install_update` (no value) query
+the configured Gitea server for a newer release and install it, respectively.
+Both are rejected with an error on `cmd/response` when no update server URL
+is configured; see **Firmware Updates** below.
+
 ## Development
 
 ### Building from source
@@ -170,13 +193,13 @@ podman run --rm -v $PWD:/workspace -w /workspace \
 
 ### Testing
 
-`make test` builds and runs the host-side unit tests for the protocol encoder
-(`components/bedrest_protocol`) and the Home Assistant discovery generator
-(`main/ha_discovery.c`) without any ESP-IDF tooling: command tables are
-verified byte-for-byte against the original bedrest.js, argument
-injection/checksums are property-tested across all in-range values, decimal
-MQTT value conversion is covered, and every discovery entity type (number,
-button, select, binary_sensor) is checked for valid JSON structure.
+`make test` builds and runs the host-side unit tests without any ESP-IDF
+tooling: command tables are verified byte-for-byte against the original
+bedrest.js, argument injection/checksums are property-tested across all
+in-range values, decimal MQTT value conversion is covered, every discovery
+entity type (number, button, select, binary_sensor) is checked for valid JSON
+structure, command-payload parsing (`command_parse.c`) and the OTA version
+comparison (`version_compare.c`) have dedicated tests.
 
 ### CI
 
@@ -187,10 +210,16 @@ attached (including the merged single-file image).
 ## Project Layout
 
 ```
-main/               Firmware entry point, MQTT/WiFi glue, BLE bed driver,
-                    captive-portal provisioning + NVS config store
-components/         bedrest_protocol: portable command encoder (testable off-target)
-test/               Host-side unit tests for the protocol encoder
+main/               Firmware entry point, WiFi glue, BLE bed driver,
+                    MQTT service (mqtt_service + commands/ota/discovery
+                    publish), motion latching/watchdog, captive-portal and
+                    always-on config web UI
+test/               Host-side unit tests (no ESP-IDF needed)
+components/
+  bedrest_protocol/ Portable command encoder + payload parser (host-testable)
+  bedrest_config/   NVS-backed runtime config store
+  ota_update/       Gitea release check + esp_https_ota install, pure
+                    version comparison shared with the host tests
 .gitea/workflows/   CI: test → build firmware → release on tag
 ```
 
@@ -205,7 +234,9 @@ already), and the bed appears automatically as a device ("`<label>` Bed") with:
 - **Buttons**: Flat, Zero-G, Anti Snore, Stop Timer, Light Toggle, memory
   presets (save/recall 1–4), and the motion jog buttons;
 - **Select**: Full Body Massage preset;
-- **Binary sensor**: Bed Connectivity (driven by the availability topic).
+- **Binary sensor**: Bed Connectivity (driven by the availability topic);
+- **Text sensors**: Firmware Version, Latest Firmware and OTA Progress —
+  these back the update workflow described under **Firmware Updates**.
 
 Discovery configs are retained on `homeassistant/<component>/bedrest_<label>_<entity>/config`
 and re-published on every connect, so they survive HA reinstalls. If you rename
@@ -223,6 +254,34 @@ watchdog guarantees motion stops even if the release never arrives).
 
 Alternatively, send `{"cmd":"headup","timeout_ms":3000}` from an automation or
 script for "move for 3 seconds" behavior with native entities.
+
+## Firmware Updates
+
+Updates are pulled from a self-hosted Gitea over HTTPS; there is no public
+update channel. Configure the server in the setup form (or via the always-on
+config UI) with:
+
+- **Firmware update server URL**: the Gitea *server root* only, e.g.
+  `https://git.example.net` — the owner/repo path is baked into the firmware;
+- **Firmware update token** (optional): a read-only PAT if the repository is
+  private. It is stored unencrypted in NVS alongside the MQTT credentials.
+
+Leave the URL empty to disable update checks entirely.
+
+Then either press **Check for Update** / **Install Update** in Home Assistant
+(the buttons are always published, even when OTA is disabled — they reply with
+an error on `cmd/response`), or send the commands over MQTT:
+
+```json
+{"cmd":"check_update"}
+{"cmd":"install_update"}
+```
+
+`install_update` downloads the newest release's `bedrest-esp32.bin`, validates
+it, reboots into it, and the bootloader rolls back automatically if the new
+image fails to boot. Install progress appears on
+`bedrest/<label>/state/ota_progress`. There is no anti-rollback: pushing an
+older tag will not downgrade a device that already runs a newer one.
 
 ### Manual MQTT (no discovery)
 

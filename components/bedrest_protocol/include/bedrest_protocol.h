@@ -46,7 +46,7 @@ typedef struct {
     const char *name;
     uint32_t min;
     uint32_t max;
-    /** Byte offset in the packet where the hex argument is injected. */
+    /** Byte offset in the packet where the value argument is injected. */
     uint8_t arg_pos;
     /** Length of the injected argument (1 or 2 bytes). */
     uint8_t arg_len;
@@ -58,8 +58,8 @@ typedef struct {
 size_t bedrest_encode_fixed(const char *name, uint8_t *out, size_t out_size);
 
 /**
- * Encode a parameterized command with `value` (parsed from hex text by the
- * caller). Bounds-checks against the command's min/max, injects the argument
+ * Encode a parameterized command with `value`. Bounds-checks against the
+ * command's min/max, injects the argument
  * and recomputes the XOR checksum over all but the last byte. Returns length
  * written, or 0 if name unknown / value out of range / buffer too small.
  */
