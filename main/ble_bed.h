@@ -8,7 +8,7 @@
 #pragma once
 
 #include "esp_err.h"
-#include "util.h" /* BEDREST_MAC_BYTES */
+#include "bedrest_config.h" /* BEDREST_MAC_BYTES */
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -33,7 +33,7 @@ typedef void (*bedrest_status_cb_t)(const bedrest_status_t *status, void *user_c
 typedef void (*bedrest_link_cb_t)(bool connected, void *user_ctx);
 
 /** Initialize the BLE stack and start scanning for the configured bed.
- *  `bed_mac` must point to BEDREST_MAC_BYTES (6) bytes (see util.h). */
+ *  `bed_mac` must point to BEDREST_MAC_BYTES (6) bytes (see bedrest_config.h) */
 esp_err_t bedrest_ble_start(const uint8_t bed_mac[BEDREST_MAC_BYTES], const char *label,
                             bedrest_status_cb_t on_status, void *user_ctx,
                             bedrest_link_cb_t on_link);

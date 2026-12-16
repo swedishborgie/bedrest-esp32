@@ -13,7 +13,6 @@
 #include "mqtt_client.h"
 
 #include "ha_discovery.h"
-#include "util.h"
 
 static const char *TAG = "mqtt_svc";
 

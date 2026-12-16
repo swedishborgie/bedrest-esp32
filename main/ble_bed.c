@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "config_store.h"
+#include "bedrest_config.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"

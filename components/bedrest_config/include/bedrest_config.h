@@ -11,7 +11,10 @@
 #include <stdint.h>
 #include "esp_err.h"
 
-#include "util.h" /* BEDREST_MAC_BYTES */
+/* MAC address length in bytes. Kept here (component-local) so the component
+ * does not depend on main/util.h; main's BLE/portal code reads it from this
+ * header via bedrest_config.h. */
+#define BEDREST_MAC_BYTES 6
 
 /* Maximum lengths the WiFi driver can actually represent. wifi_sta_config_t
  * stores ssid[32] and password[64], both NUL-terminated, so a 32-char SSID or

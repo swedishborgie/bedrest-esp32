@@ -17,6 +17,7 @@
 #include "ble_bed.h"
 #include "motion_control.h"
 #include "mqtt_service.h"
+#include "util.h" /* bedrest_fmt_or_fail */
 
 static const char *TAG = "mqtt_svc";
 

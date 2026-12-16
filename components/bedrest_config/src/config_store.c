@@ -1,4 +1,4 @@
-#include "config_store.h"
+#include "bedrest_config.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,7 +8,6 @@
 #include "nvs_flash.h"
 #include "nvs.h"
 
-#include "util.h"
 
 static const char *TAG = "config";
 

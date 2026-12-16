@@ -19,7 +19,7 @@
 #define CMD_MAX_LEN 192
 
 #include "bedrest_protocol.h" /* BED_POSITION_MIN/MAX, BED_MASSAGE_MIN/MAX */
-#include "config_store.h"     /* BEDREST_LABEL_MAX_LEN */
+#include "bedrest_config.h"     /* BEDREST_LABEL_MAX_LEN */
 
 /* The esp-mqtt client handle (NULL when disconnected). */
 extern esp_mqtt_client_handle_t mqtt_service_get_client(void);

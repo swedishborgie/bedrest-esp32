@@ -17,7 +17,6 @@
 
 #include "portal_dns.h"
 #include "portal_page.h"
-#include "util.h"
 
 static const char *TAG = "portal";
 
@@ -238,7 +237,7 @@ static esp_err_t handle_save(httpd_req_t *req) {
     }
 
     /* Largest form payload we accept: the fields are each capped by
-     * config_store.h limits plus JSON overhead; read_body() rejects anything
+     * bedrest_config.h limits plus JSON overhead; read_body() rejects anything
      * larger rather than truncating. */
     char buf[1024];
     if (read_body(req, buf, sizeof(buf)) < 0) {
@@ -301,7 +300,7 @@ static esp_err_t handle_save(httpd_req_t *req) {
     /* Reject over-long WiFi credentials with a specific message: accepting
      * them would save config that bedrest_config_load rejects at boot,
      * bouncing the device back to the portal in a loop. Limits are the ones
-     * wifi_sta_config_t can actually represent (see config_store.h). */
+     * wifi_sta_config_t can actually represent (see bedrest_config.h) */
     if (strlen(cfg.ssid) > BEDREST_SSID_MAX_LEN ||
         strlen(cfg.pass) > BEDREST_PASS_MAX_LEN) {
         /* The format below is ~60 fixed chars plus up to 3 digits per limit

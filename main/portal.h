@@ -13,7 +13,7 @@
 #pragma once
 
 #include "esp_err.h"
-#include "config_store.h"
+#include "bedrest_config.h"
 
 /** Start SoftAP + DNS hijack + HTTP portal. Does not block. */
 esp_err_t bedrest_portal_start(void);

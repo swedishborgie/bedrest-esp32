@@ -21,7 +21,7 @@
 
 #include "bedrest_protocol.h"
 #include "ble_bed.h"
-#include "config_store.h"
+#include "bedrest_config.h"
 #include "motion_control.h"
 #include "mqtt_int.h"
 

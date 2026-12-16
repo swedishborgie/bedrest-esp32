@@ -29,8 +29,7 @@
 #include "motion_control.h"
 #include "mqtt_service.h"
 #include "ota_update.h"
-#include "util.h"
-#include "config_store.h"
+#include "bedrest_config.h"
 #include "portal.h"
 
 static const char *TAG = "bedrest";
