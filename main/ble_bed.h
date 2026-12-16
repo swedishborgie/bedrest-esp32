@@ -38,7 +38,7 @@ esp_err_t bedrest_ble_start(const uint8_t bed_mac[BEDREST_MAC_BYTES], const char
                             bedrest_status_cb_t on_status, void *user_ctx,
                             bedrest_link_cb_t on_link);
 
-/** Send an already-encoded command packet to the bed (write without response). */
+/** Send an already-encoded command packet to the bed. */
 esp_err_t bedrest_ble_send(const uint8_t *packet, size_t len);
 
 /** True if we currently have a GATT connection to the bed. */

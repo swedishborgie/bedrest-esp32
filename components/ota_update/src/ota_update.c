@@ -102,9 +102,6 @@ const char *bedrest_ota_current_version(void) {
     return desc->version;
 }
 
-/* Version comparison itself lives in version_compare.c (pure, host-testable).
- * The header above declares bedrest_ota_compare_versions(). */
-
 /* ---- Gitea API interaction ---- */
 
 /** Build "<base><suffix>" into buf; returns false on truncation. */

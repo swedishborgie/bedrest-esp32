@@ -1,8 +1,7 @@
 /**
- * MQTT service: client lifecycle, topic management and state publication.
- * The other responsibilities that used to live here were extracted into:
- *   - mqtt_commands.c: command JSON parsing + dispatch (incl. OTA routing)
- *   - ha_discovery_publish.c: Home Assistant discovery announcements
+ * MQTT service: esp-mqtt client lifecycle, topic management and state
+ * publication. Command dispatch lives in mqtt_commands.c, OTA handling in
+ * mqtt_ota.c and HA discovery announcements in ha_discovery_publish.c.
  */
 #include "mqtt_service.h"
 
@@ -58,8 +57,7 @@ static char s_topic_state_head_pos[TOPIC_STATE_LEN];
 static char s_topic_state_foot_pos[TOPIC_STATE_LEN];
 static char s_topic_state_head_massage[TOPIC_STATE_LEN];
 static char s_topic_state_foot_massage[TOPIC_STATE_LEN];
-/* OTA state topics (HA-facing): current/latest version + install progress;
- * published from mqtt_ota.c. */
+/* OTA state topics (HA-facing): current/latest version + install progress. */
 char s_topic_state_firmware_ver[TOPIC_STATE_LEN];
 char s_topic_state_latest_ver[TOPIC_STATE_LEN];
 char s_topic_state_ota_progress[TOPIC_STATE_LEN];
@@ -67,7 +65,7 @@ char s_topic_state_ota_progress[TOPIC_STATE_LEN];
 /** Format into buf, failing loudly on truncation. Topic buffers are sized
  *  for the max label (31 chars) + longest suffix; this check exists so a
  *  future label-length change can't silently produce truncated topics.
- *  Shared with mqtt_ota.c / ha_discovery_publish.c via mqtt_service.h. */
+ *  Shared with mqtt_ota.c / ha_discovery_publish.c via mqtt_int.h. */
 bool mqtt_fmt_or_fail(char *buf, size_t size, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -225,9 +223,8 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
             break;
         }
         if (ev->current_data_offset != 0 || ev->data_len < ev->total_data_len) {
-            /* Fragmented delivery: we don't reassemble (no legitimate command
-             * needs it), so the message simply never parses. Log once per
-             * stray chunk and move on. */
+            /* Fragmented delivery: not reassembled (see above), so the
+             * message simply never parses. Log once per stray chunk. */
             ESP_LOGW(TAG, "Ignoring fragmented MQTT command (%d of %d bytes)",
                      ev->data_len, ev->total_data_len);
             break;

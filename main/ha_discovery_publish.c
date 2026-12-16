@@ -1,8 +1,7 @@
 /**
  * Home Assistant discovery announcements: publishes retained config messages
- * for every entity on MQTT connect. Split out of mqtt_service.c; the payload
- * rendering itself lives in ha_discovery.c (host-testable). See mqtt_int.h
- * for the shared interface.
+ * for every entity on MQTT connect. The payload rendering itself lives in
+ * ha_discovery.c (host-testable); see mqtt_int.h for the shared interface.
  */
 #include "mqtt_int.h"
 

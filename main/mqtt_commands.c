@@ -1,7 +1,7 @@
 /**
  * MQTT command parsing and dispatch: JSON validation, bed-command encoding,
- * motion latching and stop-command handling. Split out of mqtt_service.c;
- * see mqtt_int.h for the shared interface.
+ * motion latching and stop-command handling. See mqtt_int.h for the shared
+ * interface with the rest of the MQTT service modules.
  */
 #include "mqtt_int.h"
 
@@ -50,21 +50,6 @@ esp_err_t mqtt_commands_send_stop_cmd(const char *cmd_name) {
 void mqtt_commands_watchdog_stopped(const char *reason) {
     mqtt_publish_cmd_response("watchdog", false, reason);
 }
-
-/* ---- full-body massage cancel ----
- *
- * stopmassage also cancels a timed full-body program (fullbodymassage
- * 0x41-0x44, matching the Reverie app's Service108 massageToLevel(1..4)).
- * The bed exposes NO cancel frame: stopmassage (55 35 60), stopmotion and
- * stoptimer were all verified on hardware NOT to interrupt a running
- * program. The one cancel verified on hardware is zeroing both wave massage
- * sliders (headmassage/footmassage 0), which stops the motors without moving
- * the bed's positions. We always send both on stopmassage: the bed reports
- * no active program, so we cannot know whether a program is running (it may
- * have been started by the physical remote or before a reboot). The extra
- * two frames are harmless when nothing is running.
- *
- * The dispatch code below implements that cancel inline. */
 
 /* ---- command dispatch ---- */
 
@@ -135,13 +120,12 @@ void mqtt_dispatch_command(char *json) {
             (strcmp(cmd_name, "stopmotion") == 0 ||
              strcmp(cmd_name, "stopmassage") == 0)) {
             motion_handle(cmd_name, 0);
-            /* stopmassage also cancels a running full-body program. The bed
-             * has no dedicated cancel frame (all four candidate stop frames
-             * were verified ineffective on hardware). Zeroing both wave
-             * massage sliders stops the program's motors without moving the
-             * bed's positions. Sent unconditionally: the bed reports no
-             * active program, so we cannot know one is running. Report
-             * failure loudly if the link is down so the cancel isn't silently
+            /* stopmassage also cancels a running full-body program: zeroing
+             * both wave massage sliders stops the program's motors without
+             * moving the bed's positions (the bed has no dedicated cancel
+             * frame). Sent unconditionally: the bed reports no active
+             * program, so we cannot know one is running. Report failure
+             * loudly if the link is down so the cancel isn't silently
              * skipped. */
             if (strcmp(cmd_name, "stopmassage") == 0) {
                 esp_err_t head_err = bedrest_send_command("headmassage",

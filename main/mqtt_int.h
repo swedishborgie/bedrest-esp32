@@ -1,7 +1,7 @@
 /**
  * Private interface between the MQTT service modules.
  *
- * mqtt_service.c owns the esp-mqtt client and all topic buffers; the split
+ * mqtt_service.c owns the esp-mqtt client and all topic buffers; the other
  * modules (mqtt_commands.c, mqtt_ota.c, ha_discovery_publish.c) reach the
  * shared bits through this header only. Nothing outside the main component
  * should include it — the public surface stays in mqtt_service.h.

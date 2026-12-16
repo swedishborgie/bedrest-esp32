@@ -20,8 +20,9 @@ extern "C" {
 
 /* Wire-protocol limits for the parameterized position/massage commands.
  * Single source of truth: ARG_COMMANDS in bed_command.c enforces these via
- * min/max, and main.c sizes the HA number entities and the position-limit
- * auto-stop from them. The values match bedrest.js / the 0x51-0x54 ranges. */
+ * min/max; ha_discovery_publish.c sizes the HA number entities and
+ * motion_control.c the position-limit auto-stop from them. The values match
+ * bedrest.js / the 0x51-0x54 ranges. */
 #define BED_POSITION_MIN 0
 #define BED_POSITION_MAX 100 /* headposition/footposition (0x55 0x51 / 0x52) */
 #define BED_MASSAGE_MIN 0

@@ -1,6 +1,7 @@
 /**
- * MQTT OTA support: status sensors, install task, command routing.
- * Split out of mqtt_service.c; see mqtt_int.h for the shared interface.
+ * MQTT OTA support: status sensors, install task, command routing. See
+ * mqtt_int.h for the shared interface with the rest of the MQTT service
+ * modules.
  */
 #include "mqtt_int.h"
 

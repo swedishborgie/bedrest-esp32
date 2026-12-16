@@ -52,10 +52,9 @@ static config_saved_fn_t s_on_config_saved;
  *
  * The scan kicked off in bedrest_portal_start() can still be running when
  * the browser asks /scan; esp_wifi_scan_get_ap_records() then fails with
- * ESP_ERR_WIFI_STATE ("scan in progress") rather than returning results,
- * which showed up as an empty SSID list. handle_scan() now waits on the
- * WIFI_EVENT_SCAN_DONE event (bounded by SCAN_POLL_COUNT x
- * SCAN_POLL_DELAY_MS) before fetching the records. */
+ * ESP_ERR_WIFI_STATE ("scan in progress") rather than returning results.
+ * handle_scan() waits on the WIFI_EVENT_SCAN_DONE event (bounded by
+ * SCAN_POLL_COUNT x SCAN_POLL_DELAY_MS) before fetching the records. */
 #define SCAN_POLL_COUNT 30
 #define SCAN_POLL_DELAY_MS 200
 static EventGroupHandle_t s_scan_events;

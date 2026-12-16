@@ -23,16 +23,14 @@ typedef enum {
     MOTION_RESULT_LATCHED,     /**< hold-to-move command latched */
 } motion_result_t;
 
-/** Latch bits for the position commands (internal layout, exposed so main.c
- *  can name them when inspecting latch state). */
+/** Latch bits for the position commands. */
 #define MOTION_BIT_HEADUP    0x01
 #define MOTION_BIT_HEADDOWN  0x02
 #define MOTION_BIT_FOOTUP    0x04
 #define MOTION_BIT_FOOTDOWN  0x08
 
-/** Sends one fixed bed command (e.g. "stopmotion") over BLE. Provided by the
- *  BLE layer in main.c; motion_force_stop calls it when tearing down latched
- *  motion. */
+/** Sends one fixed bed command (e.g. "stopmotion") over BLE; motion_force_stop
+ *  calls it when tearing down latched motion. */
 typedef esp_err_t (*motion_send_fn)(const char *cmd_name);
 
 /** Start the watchdog task. `send_stop` is used to send bed stop packets on
@@ -69,7 +67,7 @@ bool motion_position_limit_reached(uint8_t head_pos, uint8_t foot_pos);
  *  collapse into one (the latch is swapped atomically). */
 void motion_force_stop(const char *reason, bool send_stop);
 
-/** Accepted hold-to-move timeout window (ms); main.c shows these in the
- *  validation error message when a command falls outside them. */
+/** Accepted hold-to-move timeout window (ms); enforced by bedrest_parse_command()
+ *  and shown in the validation error message when a command falls outside them. */
 #define MOTION_TIMEOUT_MIN_MS 200
 #define MOTION_TIMEOUT_MAX_MS 120000
