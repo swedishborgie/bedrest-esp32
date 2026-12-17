@@ -53,13 +53,15 @@ if [ "$CODE" != "201" ] && [ "$CODE" != "200" ]; then
     echo
 fi
 
+# GitHub formats JSON with spaces after colons ("id": 123), so match the
+# colon and optional whitespace explicitly. Take the FIRST id in the document:
+# for a release object that is the release's own id, not a nested author.id.
 if [ "$CODE" = "201" ] || [ "$CODE" = "200" ]; then
-    # Extract the top-level release id: the FIRST "id":N in the JSON (not nested author.id).
-    RID=$(grep -o '"id":[0-9]*' "$CREATE_FILE" | head -1 | cut -d: -f2)
+    RID=$(grep -oE '"id": ?[0-9]+' "$CREATE_FILE" | head -1 | grep -oE '[0-9]+')
 else
     RID=$(curl -s -H "$AUTH" -H "$ACCEPT" \
         "${API_ROOT}/repos/${REPO}/releases/tags/${TAG_NAME}" \
-        | grep -o '"id":[0-9]*' | head -1 | cut -d: -f2)
+        | grep -oE '"id": ?[0-9]+' | head -1 | grep -oE '[0-9]+')
 fi
 rm -f "$PAYLOAD_FILE"
 
