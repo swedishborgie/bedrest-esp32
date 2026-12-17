@@ -32,14 +32,6 @@ static esp_err_t get_str_ex(nvs_handle_t h, const char *key, char *dst,
     *present = (err == ESP_OK);
     return err;
 }
-    if (err != ESP_OK) {
-        /* Corrupt or oversized entry: leave dst empty so validation fails
-         * loudly instead of using a partially-read value. */
-        dst[0] = '\0';
-        ESP_LOGE(TAG, "reading '%s' failed: %s", key, esp_err_to_name(err));
-    }
-    return err;
-}
 
 static esp_err_t put_str(nvs_handle_t h, const char *key, const char *val) {
     if (val == NULL || val[0] == '\0') {
