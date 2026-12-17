@@ -341,6 +341,11 @@ esp_err_t bedrest_ota_install(void (*on_progress)(size_t, size_t, void *),
     http_cfg.crt_bundle_attach = esp_crt_bundle_attach;
     http_cfg.user_agent = OTA_USER_AGENT;
     http_cfg.max_redirection_count = 5;
+    /* The default HTTP buffer is 512 bytes (DEFAULT_HTTP_BUF_SIZE), which
+     * exhausts quickly when streaming a ~1.3 MB image over TLS with
+     * redirects — observed as "HTTP_CLIENT: Out of buffer" mid-download.
+     * 4 KB is comfortably within heap budget and eliminates the failure. */
+    http_cfg.buffer_size = 4096;
 
     esp_https_ota_config_t ota_cfg = {0};
     ota_cfg.http_config = &http_cfg;
