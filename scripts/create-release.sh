@@ -71,7 +71,10 @@ if [ -z "$RID" ]; then
 fi
 echo "Release id: $RID"
 
-# Attach firmware binaries (skip any that already exist)
+# Attach firmware binaries. GitHub serves release-asset uploads from
+# uploads.github.com, not api.github.com (hitting the API host 404s).
+UPLOAD_ROOT="https://uploads.github.com"
+UPLOAD_FAIL=0
 for f in build/bedrest-esp32-merged.bin \
          build/bedrest-esp32.bin \
          build/bootloader/bootloader.bin \
@@ -82,8 +85,17 @@ for f in build/bedrest-esp32-merged.bin \
     CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
         -H "$AUTH" -H "$ACCEPT" -H "$BIN_CT" \
         --data-binary "@${f}" \
-        "${API_ROOT}/repos/${REPO}/releases/${RID}/assets?name=${NAME}")
+        "${UPLOAD_ROOT}/repos/${REPO}/releases/${RID}/assets?name=${NAME}")
     echo "asset ${NAME}: HTTP $CODE"
+    # 201 = uploaded; 422 = asset with this name already exists (fine).
+    case "$CODE" in
+        201|422) ;;
+        *) UPLOAD_FAIL=1 ;;
+    esac
 done
+if [ "$UPLOAD_FAIL" != "0" ]; then
+    echo "::error::One or more asset uploads failed"
+    exit 1
+fi
 
 rm -f "$CREATE_FILE"
