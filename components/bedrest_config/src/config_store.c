@@ -60,6 +60,7 @@ bool bedrest_config_load(bedrest_config_t *cfg) {
     /* Factory fallbacks from Kconfig (may be empty strings). */
     strlcpy(cfg->mqtt_uri, CONFIG_BEDREST_MQTT_URI, sizeof(cfg->mqtt_uri));
     strlcpy(cfg->label, CONFIG_BEDREST_BED_LABEL, sizeof(cfg->label));
+    strlcpy(cfg->ota_url_base, CONFIG_BEDREST_OTA_URL_BASE, sizeof(cfg->ota_url_base));
 
     nvs_handle_t h;
     esp_err_t err = nvs_open(NVS_NS, NVS_READONLY, &h);
@@ -80,7 +81,6 @@ bool bedrest_config_load(bedrest_config_t *cfg) {
     get_str(h, "bed_mac", cfg->bed_mac, sizeof(cfg->bed_mac));
     get_str(h, "label", cfg->label, sizeof(cfg->label));
     get_str(h, "ota_url_base", cfg->ota_url_base, sizeof(cfg->ota_url_base));
-    get_str(h, "ota_token", cfg->ota_token, sizeof(cfg->ota_token));
     nvs_close(h);
 
 validate:
@@ -125,7 +125,6 @@ esp_err_t bedrest_config_save(const bedrest_config_t *cfg) {
     if (err == ESP_OK) err = put_str(h, "bed_mac", cfg->bed_mac);
     if (err == ESP_OK) err = put_str(h, "label", cfg->label);
     if (err == ESP_OK) err = put_str(h, "ota_url_base", cfg->ota_url_base);
-    if (err == ESP_OK) err = put_str(h, "ota_token", cfg->ota_token);
     if (err == ESP_OK) err = nvs_commit(h);
     nvs_close(h);
     return err;

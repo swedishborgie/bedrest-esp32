@@ -39,16 +39,15 @@
 #define BEDREST_MQTT_USER_MAX_LEN 63
 #define BEDREST_MQTT_PASS_MAX_LEN 63
 
-/* OTA feed settings: base URL of the Gitea repo API root — e.g.
- * https://git.example/api/v1/repos/OWNER/REPO — to which the OTA component
- * appends /releases/latest and /releases/download/<tag>/<asset> (empty
- * disables OTA), plus an optional read-only token for private repos.
+/* OTA feed setting: base URL of the release server root — e.g.
+ * https://github.com — to which the OTA component appends
+ * /repos/OWNER/REPO/releases/latest and /releases/download/<tag>/<asset>
+ * (empty disables OTA). The repo path is baked into the firmware.
  *
- * The ota_update component mirrors these limits as its own buffer sizes
- * (OTA_BASE_URL_MAX / OTA_TOKEN_MAX = value + 1 for NUL); it cannot include
- * this header, so change both places together if these ever move. */
+ * The ota_update component mirrors this limit as its own buffer size
+ * (OTA_BASE_URL_MAX = value + 1 for NUL); it cannot include this header, so
+ * change both places together if this ever moves. */
 #define BEDREST_OTA_URL_BASE_MAX_LEN 159
-#define BEDREST_OTA_TOKEN_MAX_LEN 63
 
 typedef struct {
     char ssid[BEDREST_SSID_MAX_LEN + 2]; /* WiFi SSID (see max-len notes) */
@@ -59,7 +58,6 @@ typedef struct {
     char bed_mac[BEDREST_MAC_STR_LEN]; /* "AA:BB:CC:DD:EE:FF" */
     char label[BEDREST_LABEL_MAX_LEN + 1]; /* bed label used in MQTT topics */
     char ota_url_base[BEDREST_OTA_URL_BASE_MAX_LEN + 1];
-    char ota_token[BEDREST_OTA_TOKEN_MAX_LEN + 1];
 } bedrest_config_t;
 
 /** Initialize NVS (flash init + partition check). Call once at boot. */

@@ -1,48 +1,29 @@
 #!/bin/sh
-# Create a Gitea release for the current tag and attach firmware binaries.
-# Auth: RELEASE_TOKEN repo secret (PAT with write:repository scope). The
-# auto-injected task token cannot be used here: Gitea reserves secret names
-# starting with GITEA_/GITHUB_, and the per-task token lacks release-write.
+# Create a GitHub release for the current tag and attach firmware binaries.
+# Auth: GH_TOKEN env var — set to secrets.GITHUB_TOKEN in CI (the built-in
+# token has contents:write via the job's permissions block; no PAT needed).
 set -e
 
 TAG_NAME="${GITHUB_REF#refs/tags/}"
 VERSION="${BUILD_VERSION:-dev}"
 SHA="${GITHUB_SHA}"
 
-# The repo owner/name is masked in GITHUB_REPOSITORY inside act runners,
-# so hardcode it (one repo per workflow).
-REPO="swedishborgie/bedrest-esp32"
+API_ROOT="https://api.github.com"
+REPO="${GITHUB_REPOSITORY}"
+[ -z "$REPO" ] && { echo "::error::GITHUB_REPOSITORY unset (run inside GitHub Actions)"; exit 1; }
 
-TOKEN="${RELEASE_TOKEN}"
-[ -z "$TOKEN" ] && TOKEN="${RELEASE_TOKEN}"
-[ -z "$TOKEN" ] && TOKEN="${GITHUB_TOKEN}"
+TOKEN="${GH_TOKEN:-$GITHUB_TOKEN}"
 if [ -z "$TOKEN" ]; then
-    echo "::error::No API token available (RELEASE_TOKEN/GITEA_TOKEN/GITHUB_TOKEN unset)."
+    echo "::error::No token available (GH_TOKEN/GITHUB_TOKEN unset)."
     exit 1
 fi
-echo "Token length: ${#TOKEN} chars"
 
-# Determine a working API root. GITHUB_SERVER_URL inside act may be the
-# in-cluster service URL; probe candidates and pick the first that answers.
-API_ROOT=""
-for candidate in "$GITHUB_SERVER_URL" "https://git.michaelpowers.net"; do
-    [ -z "$candidate" ] && continue
-    code=$(curl -s -o /dev/null -w '%{http_code}' \
-        "${candidate}/api/v1/version" || true)
-    echo "Probe ${candidate}/api/v1/version -> HTTP $code"
-    [ "$code" = "200" ] && { API_ROOT="${candidate}/api/v1"; break; }
-done
-if [ -z "$API_ROOT" ]; then
-    echo "::error::No working API root found (checked GITHUB_SERVER_URL and git.michaelpowers.net)"
-    exit 1
-fi
-echo "Using API root: ${API_ROOT}"
-
-AUTH="Authorization: token ${TOKEN}"
+AUTH="Authorization: Bearer ${TOKEN}"
+ACCEPT="Accept: application/vnd.github+json"
 JSON_CT="Content-Type: application/json"
 BIN_CT="Content-Type: application/octet-stream"
 
-# Build the JSON payload safely with python3 (available in act containers).
+# Build the JSON payload safely with python3 (available in CI containers).
 PAYLOAD_FILE=$(mktemp)
 TAG_NAME="$TAG_NAME" BUILD_VERSION="$VERSION" SHA="$SHA" python3 - <<'PYEOF' > "$PAYLOAD_FILE"
 import json, os
@@ -62,7 +43,7 @@ PYEOF
 # Create release; tolerate "already exists" by looking it up.
 CREATE_FILE=$(mktemp)
 CODE=$(curl -s -o "$CREATE_FILE" -w '%{http_code}' -X POST \
-    -H "$AUTH" -H "$JSON_CT" \
+    -H "$AUTH" -H "$ACCEPT" -H "$JSON_CT" \
     "${API_ROOT}/repos/${REPO}/releases" \
     --data-binary "@${PAYLOAD_FILE}")
 echo "Release create: HTTP $CODE"
@@ -76,7 +57,8 @@ if [ "$CODE" = "201" ] || [ "$CODE" = "200" ]; then
     # Extract the top-level release id: the FIRST "id":N in the JSON (not nested author.id).
     RID=$(grep -o '"id":[0-9]*' "$CREATE_FILE" | head -1 | cut -d: -f2)
 else
-    RID=$(curl -s -H "$AUTH" "${API_ROOT}/repos/${REPO}/releases/tags/${TAG_NAME}" \
+    RID=$(curl -s -H "$AUTH" -H "$ACCEPT" \
+        "${API_ROOT}/repos/${REPO}/releases/tags/${TAG_NAME}" \
         | grep -o '"id":[0-9]*' | head -1 | cut -d: -f2)
 fi
 rm -f "$PAYLOAD_FILE"
@@ -96,7 +78,7 @@ for f in build/bedrest-esp32-merged.bin \
     [ -f "$f" ] || { echo "missing: $f"; continue; }
     NAME=$(basename "$f")
     CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
-        -H "$AUTH" -H "$BIN_CT" \
+        -H "$AUTH" -H "$ACCEPT" -H "$BIN_CT" \
         --data-binary "@${f}" \
         "${API_ROOT}/repos/${REPO}/releases/${RID}/assets?name=${NAME}")
     echo "asset ${NAME}: HTTP $CODE"

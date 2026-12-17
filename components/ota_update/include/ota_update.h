@@ -1,12 +1,11 @@
 /**
- * Private OTA updates for BedREST, pulling release assets from a self-hosted
- * Gitea over HTTPS.
+ * OTA updates for BedREST, pulling release assets from public GitHub
+ * releases over HTTPS.
  *
- * Design: the firmware base URL and optional token are fixed in NVS (set via
- * the captive portal); MQTT commands can only trigger a check or an install,
- * never point the device at an arbitrary URL (no SSRF / firmware-injection
- * surface). Version comparison is a pure function so it can be unit-tested on
- * the host.
+ * Design: the firmware base URL is fixed in NVS (set via the captive
+ * portal); MQTT commands can only trigger a check or an install, never point
+ * the device at an arbitrary URL (no SSRF / firmware-injection surface).
+ * Version comparison is a pure function so it can be unit-tested on the host.
  */
 #pragma once
 
@@ -33,14 +32,14 @@ typedef enum {
     BEDREST_OTA_UPDATE_ERROR,      /* fetch/parse failed */
 } bedrest_ota_check_result_t;
 
-/** Initialize OTA state. Call once after NVS is up. `base_url` and `token`
- *  are copied; empty base_url disables update checks entirely. */
-esp_err_t bedrest_ota_init(const char *base_url, const char *token);
+/** Initialize OTA state. Call once after NVS is up. `base_url` is copied;
+ *  empty base_url disables update checks entirely. */
+esp_err_t bedrest_ota_init(const char *base_url);
 
 /** Current firmware version string (stamped at build time, e.g. "0.1.42"). */
 const char *bedrest_ota_current_version(void);
 
-/** Query the Gitea releases API for the latest release tag. On success fills
+/** Query the GitHub releases API for the latest release tag. On success fills
  *  `latest` (up to out_size bytes) and returns UPDATE_AVAILABLE if it is
  *  newer than the running firmware, UPDATE_NONE otherwise. Never blocks for
  *  longer than the configured HTTP timeout. */

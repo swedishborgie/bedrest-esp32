@@ -17,6 +17,11 @@ CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 
+# CA certificate bundle for OTA TLS validation (GitHub release downloads are
+# public, so standard CAs suffice — no embedded pins).
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y
+
 # OTA safety net: a freshly written image boots in PENDING_VERIFY state and
 # the bootloader rolls back to the previous slot if we crash-loop before
 # app_main marks it valid (see main.c). Without this, a bad OTA image would

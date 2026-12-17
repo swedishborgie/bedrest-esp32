@@ -239,8 +239,8 @@ static void on_config_saved(void) {
     bool ble_changed = strcmp(new_cfg.bed_mac, s_cfg.bed_mac) != 0 ||
                        strcmp(new_cfg.label, s_cfg.label) != 0;
 
-    /* OTA feed: re-init from the new config (token never reaches logs). */
-    bedrest_ota_init(new_cfg.ota_url_base, new_cfg.ota_token);
+    /* OTA feed: re-init from the new config. */
+    bedrest_ota_init(new_cfg.ota_url_base);
 
     if (ble_changed && s_ble_started) {
         ESP_LOGW(TAG, "Bed MAC/label changed after BLE start; rebooting to "
@@ -328,9 +328,8 @@ void app_main(void) {
         }
         strlcpy(uri_host, scheme, sizeof(uri_host));
     }
-    /* OTA feed: fixed base URL (+ optional token) from NVS; empty disables
-     * update checks. The token never reaches the logs. */
-    bedrest_ota_init(s_cfg.ota_url_base, s_cfg.ota_token);
+    /* OTA feed: fixed base URL from NVS; empty disables update checks. */
+    bedrest_ota_init(s_cfg.ota_url_base);
     if (bedrest_ota_enabled()) {
         char ota_host[BEDREST_OTA_URL_BASE_MAX_LEN + 1];
         strlcpy(ota_host, s_cfg.ota_url_base, sizeof(ota_host));

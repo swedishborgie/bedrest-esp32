@@ -106,8 +106,6 @@ static esp_err_t handle_config_get(httpd_req_t *req) {
     cJSON_AddStringToObject(root, "bed_mac", cfg.bed_mac);
     cJSON_AddStringToObject(root, "label", cfg.label);
     cJSON_AddStringToObject(root, "ota_url_base", cfg.ota_url_base);
-    cJSON_AddStringToObject(root, "ota_token",
-                            cfg.ota_token[0] ? MASKED : "");
     char *json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (json == NULL) {
@@ -266,8 +264,6 @@ static esp_err_t handle_save(httpd_req_t *req) {
     too_long |= get_field_str(root, "label", cfg.label, sizeof(cfg.label)) < 0;
     too_long |= get_field_str(root, "ota_url_base", cfg.ota_url_base,
                               sizeof(cfg.ota_url_base)) < 0;
-    too_long |= get_field_str(root, "ota_token", cfg.ota_token,
-                              sizeof(cfg.ota_token)) < 0;
     cJSON_Delete(root);
 
     if (too_long) {
@@ -285,7 +281,6 @@ static esp_err_t handle_save(httpd_req_t *req) {
         struct { char *field; const char *stored_val; size_t field_size; } secrets[] = {
             {cfg.pass,      stored.pass,      sizeof(cfg.pass)},
             {cfg.mqtt_pass, stored.mqtt_pass, sizeof(cfg.mqtt_pass)},
-            {cfg.ota_token, stored.ota_token, sizeof(cfg.ota_token)},
         };
         for (size_t i = 0; i < sizeof(secrets) / sizeof(secrets[0]); i++) {
             if (strcmp(secrets[i].field, "********") == 0) {

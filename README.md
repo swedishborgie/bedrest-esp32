@@ -11,7 +11,7 @@ Target hardware: **Seeed XIAO ESP32S3** (ESP32-S3R8: 8MB flash, 8MB octal PSRAM)
 ### 1. Get the firmware
 
 Download **`bedrest-esp32-merged.bin`** from the
-[releases page](https://git.michaelpowers.net/swedishborgie/bedrest-esp32/releases)
+[releases page](https://github.com/swedishborgie/bedrest-esp32/releases)
 (this is a single image containing bootloader + partition table + app; the
 individual component binaries are attached too if you prefer flashing them
 separately).
@@ -57,8 +57,8 @@ access point:
 3. Fill in the form: WiFi network (scanned list or typed manually), WiFi
    password, MQTT broker URI/credentials, **bed MAC address** (printed on /
    documented with the bed controller), and a bed label (e.g. `alice`).
-   Optionally set a **firmware update server URL** (+ read-only token for a
-   private repo) to enable over-the-air updates — see **Firmware Updates**.
+   Optionally set a **firmware update server URL** to enable over-the-air
+   updates — see **Firmware Updates**.
 4. Tap **Save & reboot**. The setup AP is torn down and the device connects
    to your network, then to the MQTT broker and the bed over BLE.
 
@@ -96,10 +96,10 @@ below).
   commands on `bedrest/<label>/cmd` and reports results on
   `bedrest/<label>/cmd/response`. Motion commands latch with a watchdog and
   position-limit auto-stop for safety.
-- **OTA**: Pulls release assets from a self-hosted Gitea over HTTPS (server
-  URL + optional token configured via the portal, fixed in NVS — MQTT can
-  only trigger check/install, never point at an arbitrary URL). Uses
-  `esp_https_ota` with bootloader rollback on failed verification.
+- **OTA**: Pulls release assets from GitHub releases over HTTPS (server URL
+  configured via the portal, fixed in NVS — MQTT can only trigger
+  check/install, never point at an arbitrary URL). Uses `esp_https_ota` with
+  bootloader rollback on failed verification.
 - **WiFi**: STA mode. Credentials are configured at runtime via a captive
   portal (see above) and stored in NVS — nothing sensitive is compiled in.
 
@@ -166,7 +166,7 @@ The former massage-motion stop command was removed: it never stopped the
 bed's massage motors on hardware.
 
 **Update management**: `check_update` and `install_update` (no value) query
-the configured Gitea server for a newer release and install it, respectively.
+the configured update server for a newer release and install it, respectively.
 Both are rejected with an error on `cmd/response` when no update server URL
 is configured; see **Firmware Updates** below.
 
@@ -203,9 +203,9 @@ comparison (`version_compare.c`) have dedicated tests.
 
 ### CI
 
-Gitea Actions (`.gitea/workflows/build.yaml`): unit tests → firmware build in
-the ESP-IDF container → on `v*` tags, a release is created with all binaries
-attached (including the merged single-file image).
+GitHub Actions (`.github/workflows/build.yaml`): unit tests → firmware build
+in the ESP-IDF container → on `v*` tags, a release is created with all
+binaries attached (including the merged single-file image).
 
 ## Project Layout
 
@@ -218,9 +218,9 @@ test/               Host-side unit tests (no ESP-IDF needed)
 components/
   bedrest_protocol/ Portable command encoder + payload parser (host-testable)
   bedrest_config/   NVS-backed runtime config store
-  ota_update/       Gitea release check + esp_https_ota install, pure
+  ota_update/       GitHub release check + esp_https_ota install, pure
                     version comparison shared with the host tests
-.gitea/workflows/   CI: test → build firmware → release on tag
+.github/workflows/  CI: test → build firmware → release on tag
 ```
 
 ## Home Assistant Integration
@@ -257,14 +257,14 @@ script for "move for 3 seconds" behavior with native entities.
 
 ## Firmware Updates
 
-Updates are pulled from a self-hosted Gitea over HTTPS; there is no public
-update channel. Configure the server in the setup form (or via the always-on
-config UI) with:
+Updates are pulled over HTTPS from GitHub releases by default. Configure the
+server in the setup form (or via the always-on config UI) with:
 
-- **Firmware update server URL**: the Gitea *server root* only, e.g.
-  `https://git.example.net` — the owner/repo path is baked into the firmware;
-- **Firmware update token** (optional): a read-only PAT if the repository is
-  private. It is stored unencrypted in NVS alongside the MQTT credentials.
+- **Firmware update server URL**: defaults to this project's GitHub repo,
+  `https://github.com/swedishborgie/bedrest-esp32`. Version checks always
+  query the GitHub API for this repo (the owner/repo path is baked into the
+  firmware); the configured URL only selects where release binaries are
+  downloaded from, so a self-hosted mirror works too.
 
 Leave the URL empty to disable update checks entirely.
 

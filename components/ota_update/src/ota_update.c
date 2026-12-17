@@ -1,11 +1,13 @@
 /**
- * Private OTA updates from a self-hosted Gitea instance.
+ * OTA updates from public GitHub releases.
  *
- * Flow: query the releases API for the latest tag, compare against the build-
- * stamped version (pure comparison below, host-unit-testable), then stream
- * the release's `bedrest-esp32.bin` asset through esp_https_ota into the idle
- * OTA slot. The base URL and optional token are fixed in NVS; callers can
- * trigger check/install but cannot redirect the device at arbitrary URLs.
+ * Flow: query the GitHub releases API for the latest tag, compare against the
+ * build-stamped version (pure comparison below, host-unit-testable), then
+ * stream the release's `bedrest-esp32.bin` asset through esp_https_ota into
+ * the idle OTA slot. The base URL is fixed in NVS; callers can trigger
+ * check/install but cannot redirect the device at arbitrary URLs. TLS uses
+ * the ESP-IDF certificate bundle, so public CAs validate api.github.com and
+ * objects.githubusercontent.com with no embedded certificates.
  */
 #include "ota_update.h"
 
@@ -18,21 +20,20 @@
 #include "esp_http_client.h"
 #include "esp_https_ota.h"
 #include "esp_crt_bundle.h"
-#include "gitea_ca.h"
 #include "cJSON.h"
 #include "ota_update_version.h"
 
 static const char *TAG = "ota";
 
-/* Mirror the config_store.h limits: BEDREST_OTA_URL_BASE_MAX_LEN is 159 and
- * BEDREST_OTA_TOKEN_MAX_LEN is 63, both NUL-exclusive, so these buffers (which
- * hold the value plus NUL) are each one byte larger. This component deliberately
- * does not depend on main/, so the numbers are duplicated here; the arithmetic
- * below keeps the +1 explicit and a _Static_assert in bedrest_ota_init() would
- * need a header dependency, so keep them in sync by hand if the config limits
- * ever change. */
+/* GitHub rejects API requests without a User-Agent header (403), so send an
+ * identifying one on every request, including redirect hops. */
+#define OTA_USER_AGENT "bedrest-esp32-ota/1.0"
+
+/* Mirror the config_store.h limit: BEDREST_OTA_URL_BASE_MAX_LEN is 159,
+ * NUL-exclusive, so this buffer (which holds the value plus NUL) is one byte
+ * larger. This component deliberately does not depend on main/, so the number
+ * is duplicated here; keep them in sync by hand if the config limit changes. */
 #define OTA_BASE_URL_MAX 160 /* == BEDREST_OTA_URL_BASE_MAX_LEN (159) + 1 */
-#define OTA_TOKEN_MAX    64  /* == BEDREST_OTA_TOKEN_MAX_LEN (63) + 1 */
 /* Longest release tag we accept. Sized to the version-string constant in
  * ota_update_version.h: longer tags are rejected rather than truncated, so a
  * clipped tag can never be mistaken for a valid version. */
@@ -40,54 +41,48 @@ static const char *TAG = "ota";
 
 /* URL buffers: base + the longest path suffix we build. Derived from the
  * literals so a suffix change can't silently outgrow the buffer. */
-/* ota_url_base is the SERVER ROOT (e.g. https://git.example.net), not the
- * repo path: owner/repo are baked in below. The check uses the Gitea REST
- * API, because the web route <root>/<repo>/releases/latest 404s on direct
- * hits (verified on hardware). Download URLs stay on the web routes — they
- * redirect to attachment storage and carry their own access path. */
+/* ota_url_base may be either form:
+ *   - full repo root: https://github.com/OWNER/REPO (the factory default), or
+ *   - server root only: https://github.com, in which case the owner/repo
+ *     path is appended for downloads below.
+ * The version check queries the GitHub REST API on api.github.com (the web
+ * route <root>/<repo>/releases/latest returns HTML, not JSON); release
+ * downloads use the web route, which 302s to objects.githubusercontent.com —
+ * both hosts are inside the cert bundle's trust domain. */
 #define OTA_OWNER_REPO "swedishborgie/bedrest-esp32"
-#define OTA_API_REPO_PATH "/api/v1/repos/" OTA_OWNER_REPO
-#define OTA_URL_LATEST_SUFFIX OTA_API_REPO_PATH "/releases/latest"
+#define OTA_API_HOST "https://api.github.com"
+#define OTA_API_REPO_PATH "/repos/" OTA_OWNER_REPO
+#define OTA_WEB_REPO_PATH "/" OTA_OWNER_REPO
+#define OTA_URL_LATEST_SUFFIX "/releases/latest"
 #define OTA_URL_DOWNLOAD_PREFIX "/releases/download/"
 #define OTA_ASSET_NAME "bedrest-esp32.bin"
 #define OTA_URL_BUF_LEN \
-    (OTA_BASE_URL_MAX + sizeof(OTA_API_REPO_PATH) - 1 + \
-     sizeof("/releases/latest") + sizeof(OTA_URL_DOWNLOAD_PREFIX) - 1 + \
+    (OTA_BASE_URL_MAX + sizeof(OTA_WEB_REPO_PATH) - 1 + \
+     sizeof(OTA_URL_LATEST_SUFFIX) + sizeof(OTA_URL_DOWNLOAD_PREFIX) - 1 + \
      OTA_TAG_MAX_LEN + sizeof("/") + sizeof(OTA_ASSET_NAME))
-/* Gitea API responses for /releases/latest are small JSON documents. */
-/* The releases/latest JSON carries the full release body; Gitea's v0.4.0
- * payload alone is >1 KB, so 1024 truncated mid-document and cJSON_Parse
- * failed on hardware. 4 KB leaves room for larger notes. */
+/* The releases/latest JSON carries the full release body, which can exceed
+ * 1 KB; 4 KB leaves room for larger notes. */
 #define OTA_API_BUF_SIZE 4096
 
-static struct {
-    char base_url[OTA_BASE_URL_MAX];
-    char token[OTA_TOKEN_MAX];
-} s_ota;
+static char s_base_url[OTA_BASE_URL_MAX];
 
-esp_err_t bedrest_ota_init(const char *base_url, const char *token) {
-    memset(&s_ota, 0, sizeof(s_ota));
+esp_err_t bedrest_ota_init(const char *base_url) {
+    memset(s_base_url, 0, sizeof(s_base_url));
     if (base_url != NULL) {
-        strlcpy(s_ota.base_url, base_url, sizeof(s_ota.base_url));
+        strlcpy(s_base_url, base_url, sizeof(s_base_url));
         /* Trim a trailing slash so URL construction below is uniform. */
-        size_t n = strlen(s_ota.base_url);
-        while (n > 0 && s_ota.base_url[n - 1] == '/') {
-            s_ota.base_url[--n] = '\0';
+        size_t n = strlen(s_base_url);
+        while (n > 0 && s_base_url[n - 1] == '/') {
+            s_base_url[--n] = '\0';
         }
     }
-    /* NOTE: a NULL token keeps the previous one (portal round-trips the
-     * masked "********" placeholder back to us); an empty string clears it. */
-    if (token != NULL) {
-        strlcpy(s_ota.token, token, sizeof(s_ota.token));
-    }
-    ESP_LOGI(TAG, "OTA init: base='%s' token=%s",
-             s_ota.base_url[0] ? s_ota.base_url : "(unset)",
-             s_ota.token[0] ? "set" : "EMPTY");
+    ESP_LOGI(TAG, "OTA init: base='%s'",
+             s_base_url[0] ? s_base_url : "(unset)");
     return ESP_OK;
 }
 
 bool bedrest_ota_enabled(void) {
-    return s_ota.base_url[0] != '\0';
+    return s_base_url[0] != '\0';
 }
 
 const char *bedrest_ota_current_version(void) {
@@ -102,36 +97,50 @@ const char *bedrest_ota_current_version(void) {
     return desc->version;
 }
 
-/* ---- Gitea API interaction ---- */
+/* ---- GitHub API interaction ---- */
 
-/** Build "<base><suffix>" into buf; returns false on truncation. */
-static bool ota_url(char *buf, size_t size, const char *suffix) {
-    int n = snprintf(buf, size, "%s%s", s_ota.base_url, suffix);
+/** True if the configured base already ends with OWNER/REPO (the factory
+ *  default form, e.g. https://github.com/swedishborgie/bedrest-esp32).
+ *  Trailing slashes were trimmed at init. */
+static bool ota_base_has_repo_path(void) {
+    static const char REPO_SUFFIX[] = OTA_OWNER_REPO;
+    size_t base_len = strlen(s_base_url);
+    size_t suffix_len = sizeof(REPO_SUFFIX) - 1;
+    return base_len >= suffix_len &&
+           memcmp(s_base_url + base_len - suffix_len, REPO_SUFFIX,
+                  suffix_len) == 0;
+}
+
+/** Build the version-check URL on the GitHub API host into buf.
+ *  Returns false on truncation. The check always goes to api.github.com —
+ *  the configured base only selects which repository is queried (baked in),
+ *  and its host part is irrelevant for the JSON API. */
+static bool ota_api_url(char *buf, size_t size) {
+    int n = snprintf(buf, size, "%s%s%s", OTA_API_HOST,
+                     OTA_API_REPO_PATH, OTA_URL_LATEST_SUFFIX);
     return n > 0 && (size_t)n < size;
 }
 
-/** esp_https_ota hook: attach the configured bearer token right after the HTTP
- *  client is initialised, so private-repo downloads authenticate without
- *  embedding credentials in the URL. */
-static esp_err_t ota_https_client_init_cb(esp_http_client_handle_t client) {
-    if (s_ota.token[0] == '\0') {
-        return ESP_OK;
-    }
-    char auth_hdr[OTA_TOKEN_MAX + 16];
-    snprintf(auth_hdr, sizeof(auth_hdr), "Bearer %s", s_ota.token);
-    return esp_http_client_set_header(client, "Authorization", auth_hdr);
+/** Build a download/release URL on the configured base into buf; returns
+ *  false on truncation. The web repo path is appended only when the base
+ *  doesn't already carry it (server-root form). */
+static bool ota_base_url(char *buf, size_t size, const char *suffix) {
+    bool has_repo = ota_base_has_repo_path();
+    int n = snprintf(buf, size, "%s%s%s", s_base_url,
+                     has_repo ? "" : OTA_WEB_REPO_PATH, suffix);
+    return n > 0 && (size_t)n < size;
 }
 
 /** Fetch a URL into buf (NUL-terminated). Returns ESP_OK with the body on
- *  HTTP 200; otherwise ESP_FAIL (status/transport errors logged). Sends the
- *  configured bearer token when one is set. */
+ *  HTTP 200; otherwise ESP_FAIL (status/transport errors logged). */
 static esp_err_t ota_http_get(char *buf, size_t buf_size, const char *url) {
     esp_http_client_config_t cfg = {0};
     cfg.url = url;
-    /* Verify against the embedded Gitea chain (see gitea_ca.h). The repo is
-     * internal-only, so the device authenticates with its bearer token; the
-     * cert pin keeps TLS honest without depending on bundle freshness. */
-    cfg.cert_pem = GITEA_CA_PEM;
+    /* Validate against the standard CA bundle: api.github.com and the
+     * download CDN's certificate chain are both covered, so nothing needs
+     * pinning or embedding. */
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    cfg.user_agent = OTA_USER_AGENT;
     /* Bundle-free TLS handshakes are fast, but keep headroom for DNS and
      * slow links; the old 15 s default timed out mid-handshake in testing. */
     cfg.timeout_ms = 30000;
@@ -139,14 +148,6 @@ static esp_err_t ota_http_get(char *buf, size_t buf_size, const char *url) {
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (client == NULL) {
         return ESP_ERR_NO_MEM;
-    }
-    if (s_ota.token[0] != '\0') {
-        char auth_hdr[OTA_TOKEN_MAX + 16];
-        snprintf(auth_hdr, sizeof(auth_hdr), "Bearer %s", s_ota.token);
-        esp_http_client_set_header(client, "Authorization", auth_hdr);
-    } else {
-        ESP_LOGW(TAG, "GET %s: no OTA token configured (repo may be private)",
-                 url);
     }
 
     esp_err_t err = esp_http_client_open(client, 0);
@@ -157,8 +158,7 @@ static esp_err_t ota_http_get(char *buf, size_t buf_size, const char *url) {
     }
     int hdr_ret = esp_http_client_fetch_headers(client);
     /* fetch_headers returns the body length on success or a negative
-     * esp_err_t on failure; the HTTP status comes from get_status_code().
-     * (Older code compared its return against 200, which can never match.) */
+     * esp_err_t on failure; the HTTP status comes from get_status_code(). */
     if (hdr_ret < 0) {
         ESP_LOGW(TAG, "GET %s -> fetch failed: %s", url,
                  esp_err_to_name(hdr_ret));
@@ -167,12 +167,9 @@ static esp_err_t ota_http_get(char *buf, size_t buf_size, const char *url) {
         return ESP_FAIL;
     }
     /* Redirect handling: open()/fetch_headers() do NOT follow redirects by
-     * themselves — only esp_http_client_perform() loops. Observed on
-     * hardware: Gitea's 308 (API -> login page for anonymous reads) surfaced
-     * as a confusing "HTTP 404" from the redirect target. Drive the state
-     * machine manually so we can re-apply the bearer token after each hop
-     * (set_url keeps custom headers, but be explicit) and stop at the first
-     * non-redirect response. */
+     * themselves — only esp_http_client_perform() loops. GitHub's release-
+     * asset URLs 302 to the download CDN, so drive the state machine and
+     * stop at the first non-redirect response. */
     int status;
     char drain[64];
     for (int redirects = 0;; redirects++) {
@@ -195,12 +192,6 @@ static esp_err_t ota_http_get(char *buf, size_t buf_size, const char *url) {
             ESP_LOGW(TAG, "GET %s -> redirect without Location", url);
             esp_http_client_cleanup(client);
             return ESP_FAIL;
-        }
-        /* Re-arm the token: some servers strip/rotate auth on cross-hop. */
-        if (s_ota.token[0] != '\0') {
-            char auth_hdr[OTA_TOKEN_MAX + 16];
-            snprintf(auth_hdr, sizeof(auth_hdr), "Bearer %s", s_ota.token);
-            esp_http_client_set_header(client, "Authorization", auth_hdr);
         }
         if (esp_http_client_open(client, 0) != ESP_OK) {
             ESP_LOGW(TAG, "GET %s -> redirect open failed", url);
@@ -238,7 +229,7 @@ static esp_err_t ota_http_get(char *buf, size_t buf_size, const char *url) {
     return ESP_OK;
 }
 
-/** Extract the release tag from a Gitea /releases/latest JSON document.
+/** Extract the release tag from a GitHub /releases/latest JSON document.
  *  Returns true and fills `out` on success. */
 static bool ota_parse_latest_tag(const char *json, char *out, size_t out_size) {
     cJSON *root = cJSON_Parse(json);
@@ -266,7 +257,7 @@ bedrest_ota_check_result_t bedrest_ota_check(char *latest, size_t out_size) {
         return BEDREST_OTA_UPDATE_ERROR;
     }
     char url[OTA_URL_BUF_LEN];
-    if (!ota_url(url, sizeof(url), OTA_URL_LATEST_SUFFIX)) {
+    if (!ota_api_url(url, sizeof(url))) {
         return BEDREST_OTA_UPDATE_ERROR;
     }
     /* Heap, not stack: this runs on the MQTT event task whose default stack
@@ -302,9 +293,10 @@ esp_err_t bedrest_ota_install(void (*on_progress)(size_t, size_t, void *),
         return ESP_ERR_INVALID_STATE;
     }
 
-    /* Resolve the latest release tag first so we download exactly one asset. */
+    /* Resolve the latest release tag first (GitHub API) so we download
+     * exactly one asset. */
     char url[OTA_URL_BUF_LEN];
-    if (!ota_url(url, sizeof(url), OTA_URL_LATEST_SUFFIX)) {
+    if (!ota_api_url(url, sizeof(url))) {
         return ESP_ERR_INVALID_SIZE;
     }
     /* Heap for the same reason as in bedrest_ota_check(): install can run
@@ -324,9 +316,10 @@ esp_err_t bedrest_ota_install(void (*on_progress)(size_t, size_t, void *),
     }
     free(body);
 
-    /* Download URL: <base><download prefix><tag>/<asset> — the same asset
-     * name CI attaches in scripts/create-release.sh. */
-    if (!ota_url(url, sizeof(url), OTA_URL_DOWNLOAD_PREFIX)) {
+    /* Download URL on the configured base: <base>[repo path]<download
+     * prefix><tag>/<asset> — the same asset name CI attaches in
+     * scripts/create-release.sh. GitHub 302s this to the download CDN. */
+    if (!ota_base_url(url, sizeof(url), OTA_URL_DOWNLOAD_PREFIX)) {
         return ESP_ERR_INVALID_SIZE;
     }
     size_t used = strlen(url);
@@ -341,14 +334,14 @@ esp_err_t bedrest_ota_install(void (*on_progress)(size_t, size_t, void *),
     esp_http_client_config_t http_cfg = {0};
     http_cfg.url = url;
     http_cfg.timeout_ms = 60000;
-    /* Same embedded chain as the API queries (see ota_http_get). */
-    http_cfg.cert_pem = GITEA_CA_PEM;
+    /* Same CA bundle as the API query (see ota_http_get): the download URL
+     * redirects to objects.githubusercontent.com, also covered. */
+    http_cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    http_cfg.user_agent = OTA_USER_AGENT;
     http_cfg.max_redirection_count = 5;
 
     esp_https_ota_config_t ota_cfg = {0};
     ota_cfg.http_config = &http_cfg;
-    /* Token injection happens inside the init callback (see above). */
-    ota_cfg.http_client_init_cb = ota_https_client_init_cb;
 
     esp_https_ota_handle_t handle = NULL;
     esp_err_t err = esp_https_ota_begin(&ota_cfg, &handle);

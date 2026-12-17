@@ -1,5 +1,5 @@
 name: Build BedREST ESP32 Firmware
-on: [push]
+on: [push, pull_request]
 
 jobs:
   test:
@@ -38,9 +38,8 @@ jobs:
         echo "Generated version: ${VERSION}"
 
     - name: Build firmware in ESP-IDF container
-      # docker build streams context over socket (works in act containers);
-      # bind mounts don't work because $PWD is inside the job container but
-      # docker resolves paths on the host.
+      # docker build streams context over socket; bind mounts are avoided so
+      # the job works the same under act or GitHub-hosted runners.
       run: |
         docker build -f Dockerfile.ci -t bedrest-firmware:${{ steps.version.outputs.version }} .
         CID=$(docker create bedrest-firmware:${{ steps.version.outputs.version }})
@@ -50,10 +49,9 @@ jobs:
         docker cp $CID:/src/build/partition_table/partition-table.bin build/partition_table/
         docker cp $CID:/src/build/ota_data_initial.bin build/
         # Merge all images into one file flashable at offset 0x0 (no IDF needed).
-        # Bind mounts don't work in this act setup (see comment above), and a
-        # piped tar stream gets corrupted by the image entrypoint's banner on
-        # stdout — so bypass the entrypoint, silence everything but the tar,
-        # and extract it here. One short-lived container; nothing persists.
+        # Bypass the image entrypoint and stream the tar out: a piped tar can
+        # be corrupted by banner output on stdout, so silence everything but
+        # the tar and extract here. One short-lived container; nothing persists.
         set -o pipefail
         docker run --rm --entrypoint bash bedrest-firmware:${{ steps.version.outputs.version }} -c \
           ". \$IDF_PATH/export.sh >/dev/null 2>&1 && cd /src/build && esptool.py --chip esp32s3 merge_bin \
@@ -85,9 +83,9 @@ jobs:
 
     - name: Create release and attach firmware binaries (tags only)
       if: startsWith(github.ref, 'refs/tags/v')
-      # create-release.sh looks up the tag's existing release first; it must
-      # see the same version the firmware was built with.
       env:
         BUILD_VERSION: ${{ steps.version.outputs.version }}
-        RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        # The built-in token is enough on GitHub: with contents: write it can
+        # create releases and upload assets — no repo secret needed.
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: sh scripts/create-release.sh

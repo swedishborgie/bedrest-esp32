@@ -13,6 +13,10 @@ menu "BedREST Configuration"
         string "Default MQTT broker URI (mqtt://host:port)"
         default ""
 
+    config BEDREST_OTA_URL_BASE
+        string "Default OTA release server root (empty disables updates)"
+        default "https://github.com/swedishborgie/bedrest-esp32"
+
     # Consumed by components/bedrest_config (config_store.c factory fallback).
     # Defined here because Kconfig.projbuild only exists in the main component;
     # menu placement is cosmetic, the option belongs to bedrest_config.
