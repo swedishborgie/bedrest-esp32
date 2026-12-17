@@ -341,11 +341,13 @@ esp_err_t bedrest_ota_install(void (*on_progress)(size_t, size_t, void *),
     http_cfg.crt_bundle_attach = esp_crt_bundle_attach;
     http_cfg.user_agent = OTA_USER_AGENT;
     http_cfg.max_redirection_count = 5;
-    /* The default HTTP buffer is 512 bytes (DEFAULT_HTTP_BUF_SIZE), which
-     * exhausts quickly when streaming a ~1.3 MB image over TLS with
-     * redirects — observed as "HTTP_CLIENT: Out of buffer" mid-download.
-     * 4 KB is comfortably within heap budget and eliminates the failure. */
+    /* The default HTTP buffers are 512 bytes (DEFAULT_HTTP_BUF_SIZE). The
+     * TX buffer holds the request line (method + full URL path), which overflows
+     * when GitHub redirects to a long CDN URL — observed as "HTTP_CLIENT:
+     * Out of buffer" in http_client_prepare_first_line. The RX buffer streams
+     * the ~1.3 MB image body. 4 KB each is comfortably within heap budget. */
     http_cfg.buffer_size = 4096;
+    http_cfg.buffer_size_tx = 4096;
 
     esp_https_ota_config_t ota_cfg = {0};
     ota_cfg.http_config = &http_cfg;
