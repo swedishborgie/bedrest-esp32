@@ -23,14 +23,20 @@ static esp_err_t get_str(nvs_handle_t h, const char *key, char *dst, size_t len)
     return err;
 }
 
-/** Like get_str but reports whether the key was actually present, so callers
- *  can tell "never stored" (use a factory default) from "stored empty"
- *  (an explicit choice, e.g. OTA deliberately disabled). */
+/** Like get_str but reports whether the key was actually present in NVS,
+ *  so callers can tell "never stored" (use a factory default) from
+ *  "stored empty". get_str() normalises NOT_FOUND to ESP_OK + empty string,
+ *  which loses that distinction, so this re-checks the raw NVS result. */
 static esp_err_t get_str_ex(nvs_handle_t h, const char *key, char *dst,
                             size_t len, bool *present) {
-    esp_err_t err = get_str(h, key, dst, len);
-    *present = (err == ESP_OK);
-    return err;
+    size_t required = len;
+    esp_err_t raw = nvs_get_str(h, key, dst, &required);
+    *present = (raw == ESP_OK);
+    if (raw == ESP_ERR_NVS_NOT_FOUND) {
+        dst[0] = '\0';
+        return ESP_OK;
+    }
+    return raw;
 }
 
 static esp_err_t put_str(nvs_handle_t h, const char *key, const char *val) {
