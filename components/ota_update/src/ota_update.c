@@ -60,9 +60,11 @@ static const char *TAG = "ota";
     (OTA_BASE_URL_MAX + sizeof(OTA_WEB_REPO_PATH) - 1 + \
      sizeof(OTA_URL_LATEST_SUFFIX) + sizeof(OTA_URL_DOWNLOAD_PREFIX) - 1 + \
      OTA_TAG_MAX_LEN + sizeof("/") + sizeof(OTA_ASSET_NAME))
-/* The releases/latest JSON carries the full release body, which can exceed
- * 1 KB; 4 KB leaves room for larger notes. */
-#define OTA_API_BUF_SIZE 4096
+/* The releases/latest JSON carries the full release payload (body, assets,
+ * author metadata), which routinely exceeds 8 KB and has been observed at
+ * ~12 KB. 16 KB leaves generous headroom; this is heap-allocated on the MQTT
+ * event task, not stack. */
+#define OTA_API_BUF_SIZE 16384
 
 static char s_base_url[OTA_BASE_URL_MAX];
 
