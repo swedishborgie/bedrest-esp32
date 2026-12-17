@@ -20,6 +20,18 @@ static esp_err_t get_str(nvs_handle_t h, const char *key, char *dst, size_t len)
         dst[0] = '\0';
         return ESP_OK; /* treat missing as empty */
     }
+    return err;
+}
+
+/** Like get_str but reports whether the key was actually present, so callers
+ *  can tell "never stored" (use a factory default) from "stored empty"
+ *  (an explicit choice, e.g. OTA deliberately disabled). */
+static esp_err_t get_str_ex(nvs_handle_t h, const char *key, char *dst,
+                            size_t len, bool *present) {
+    esp_err_t err = get_str(h, key, dst, len);
+    *present = (err == ESP_OK);
+    return err;
+}
     if (err != ESP_OK) {
         /* Corrupt or oversized entry: leave dst empty so validation fails
          * loudly instead of using a partially-read value. */
@@ -60,7 +72,6 @@ bool bedrest_config_load(bedrest_config_t *cfg) {
     /* Factory fallbacks from Kconfig (may be empty strings). */
     strlcpy(cfg->mqtt_uri, CONFIG_BEDREST_MQTT_URI, sizeof(cfg->mqtt_uri));
     strlcpy(cfg->label, CONFIG_BEDREST_BED_LABEL, sizeof(cfg->label));
-    strlcpy(cfg->ota_url_base, CONFIG_BEDREST_OTA_URL_BASE, sizeof(cfg->ota_url_base));
 
     nvs_handle_t h;
     esp_err_t err = nvs_open(NVS_NS, NVS_READONLY, &h);
@@ -80,7 +91,19 @@ bool bedrest_config_load(bedrest_config_t *cfg) {
     get_str(h, "mqtt_pass", cfg->mqtt_pass, sizeof(cfg->mqtt_pass));
     get_str(h, "bed_mac", cfg->bed_mac, sizeof(cfg->bed_mac));
     get_str(h, "label", cfg->label, sizeof(cfg->label));
-    get_str(h, "ota_url_base", cfg->ota_url_base, sizeof(cfg->ota_url_base));
+    /* OTA base URL: apply the Kconfig factory default (this project's GitHub
+     * repo) whenever the key was never stored, so a fresh device has updates
+     * on out of the box and a blank portal field means "use the default".
+     * put_str() erases empty values, so an explicitly-blank save also lands
+     * here as "absent" and re-applies the default — that is intentional for a
+     * public release where OTA-from-GitHub is the expected baseline. */
+    bool ota_present = false;
+    get_str_ex(h, "ota_url_base", cfg->ota_url_base,
+               sizeof(cfg->ota_url_base), &ota_present);
+    if (!ota_present) {
+        strlcpy(cfg->ota_url_base, CONFIG_BEDREST_OTA_URL_BASE,
+                sizeof(cfg->ota_url_base));
+    }
     nvs_close(h);
 
 validate:

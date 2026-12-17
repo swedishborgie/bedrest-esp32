@@ -36,7 +36,7 @@ static const char PORTAL_HTML_PAGE[] =
 "<label>Bed label<input name='label' value='bed1' maxlength='31'></label>"
 "<p class='hint'>OTA: base URL the firmware downloads releases from, e.g. "
 "https://github.com/swedishborgie/bedrest-esp32. Update checks always query "
-"the GitHub API for this project's repo; leave blank to disable updates.</p>"
+"the GitHub API for this project's repo; leave blank to use the default.</p>"
 "<label>Firmware update server URL<input name='ota_url_base' maxlength='159' placeholder='https://github.com/swedishborgie/bedrest-esp32'></label>"
 "<button type='submit'>Save configuration</button>"
 "</form>"
