@@ -3,6 +3,13 @@
 # so this Dockerfile is what makes the ESP-IDF build work in GitHub Actions.
 FROM docker.io/espressif/idf:release-v5.3
 
+# The repo version (e.g. "0.5.2") for stamping the app image header. .git is
+# excluded from the build context, so CMake's `git describe` fallback cannot
+# run here; CI passes the tag-derived version instead. Empty falls back to the
+# IDF default (not suitable for releases — see build.yaml).
+ARG BEDREST_VERSION=
+ENV BEDREST_VERSION=${BEDREST_VERSION}
+
 WORKDIR /src
 COPY . /src
 

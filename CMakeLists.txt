@@ -4,12 +4,19 @@ cmake_minimum_required(VERSION 3.16)
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 
 # Embed git version/commit into the firmware for /status reporting.
-execute_process(
-    COMMAND git describe --tags --always --dirty
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    OUTPUT_VARIABLE BEDREST_VERSION
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_QUIET)
+# Preferred source is $BEDREST_VERSION: CI builds inside a container where
+# .git is excluded from the context, so `git describe` cannot run there and
+# the workflow passes the tag-derived version via Dockerfile.ci ARG/ENV.
+if(DEFINED ENV{BEDREST_VERSION} AND NOT "$ENV{BEDREST_VERSION}" STREQUAL "")
+    set(BEDREST_VERSION "$ENV{BEDREST_VERSION}")
+else()
+    execute_process(
+        COMMAND git describe --tags --always --dirty
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+        OUTPUT_VARIABLE BEDREST_VERSION
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET)
+endif()
 if(NOT BEDREST_VERSION)
     set(BEDREST_VERSION "dev")
 endif()
@@ -39,6 +46,10 @@ add_compile_definitions(
 set(BEDREST_IMAGE_VERSION "")
 if(BEDREST_VERSION MATCHES "^v?([0-9]+\.[0-9]+\.[0-9]+)")
     set(BEDREST_IMAGE_VERSION "${CMAKE_MATCH_1}")
+elseif(BEDREST_VERSION MATCHES "^0\.0\.0-(dev|ci)\.")
+    # Untagged CI builds: stamp a sentinel that sorts below every real
+    # release, so an OTA device never mistakes a dev build for newer.
+    set(BEDREST_IMAGE_VERSION "0.0.0")
 endif()
 
 if(BEDREST_IMAGE_VERSION)

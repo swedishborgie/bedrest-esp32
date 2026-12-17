@@ -21,6 +21,11 @@ jobs:
     steps:
     - name: Checkout code
       uses: actions/checkout@v5
+      with:
+        # Full history + tags: CMakeLists.txt stamps the app-image version
+        # from `git describe --tags`. Without tags the image carries the IDF
+        # default "1", which breaks OTA version comparison on-device.
+        fetch-depth: 0
 
     - name: Derive version from tag (fallback is run number)
       id: version
@@ -41,7 +46,7 @@ jobs:
       # docker build streams context over socket; bind mounts are avoided so
       # the job works the same under act or GitHub-hosted runners.
       run: |
-        docker build -f Dockerfile.ci -t bedrest-firmware:${{ steps.version.outputs.version }} .
+        docker build -f Dockerfile.ci --build-arg BEDREST_VERSION=${{ steps.version.outputs.version }} -t bedrest-firmware:${{ steps.version.outputs.version }} .
         CID=$(docker create bedrest-firmware:${{ steps.version.outputs.version }})
         mkdir -p build/bootloader build/partition_table
         docker cp $CID:/src/build/bedrest-esp32.bin build/
